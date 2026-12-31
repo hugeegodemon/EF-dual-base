@@ -248,6 +248,7 @@ async function enter() {
   $('#login').hidden = true;
   $('#app').hidden = false;
   pollStocks();
+  checkReminders();
 }
 async function fetchData(next) {
   const [loaded, games, tasks, events, stocks] = await Promise.all([
@@ -906,7 +907,7 @@ function findEntries() {
     ...(work ? [create('open', '待確認事項')] : [create('all', '筆記'), create('games', '遊戲帳號'), create('tasks', '每日任務'), create('events', '活動'), create('stocks', '股票')]),
     ...NAV[mode].map((n) => entry('前往', n.title, '', () => goTo(n.key))),
     entry('前往', '回收桶', '', () => $('#open-trash').click()),
-    entry('前往', '設定', '備份、修改密碼', () => $('#open-settings').click()),
+    entry('前往', '設定', '提醒、備份、修改密碼', () => $('#open-settings').click()),
     entry('前往', '切換環境', '', () => $('#switch').click()),
   ];
   const data = [
@@ -1557,6 +1558,90 @@ function showStock(d) {
       })));
 }
 
+/* ---------- 桌面提醒 ---------- */
+// 通知權限是跟著瀏覽器的，所以設定也存在瀏覽器裡
+const readStore = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } };
+const remindForm = $('#remind-form');
+const canNotify = () => 'Notification' in window && Notification.permission === 'granted';
+const remindSettings = () => ({ on: false, time: '09:00', ...readStore('reminders', {}) });
+
+function notify(title, body, tag, onOpen) {
+  if (!canNotify()) return false;
+  try {
+    const n = new Notification(title, { body, tag, icon: '/icon.svg', lang: 'zh-Hant' });
+    n.onclick = () => { window.focus(); n.close(); onOpen?.(); };
+    return true;
+  } catch { return false; } // 有些手機瀏覽器不支援這種通知
+}
+function dueReminders() {
+  if (mode === 'private') {
+    return lists.events.filter((e) => eventState(e).key === 'last').map((e) => ({
+      key: `event-${e.id}-${e.ends}`, title: `${e.title} 剩 ${eventState(e).text}`,
+      body: [e.game, `${clock(e.ends)} 結束`].filter(Boolean).join('　'), open: () => goTo('events', e.id),
+    }));
+  }
+  const now = new Date();
+  const { time } = remindSettings();
+  if (`${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}` < time) return [];
+  const open = items.filter((i) => !i.done);
+  const late = open.filter(isOverdue);
+  const due = open.filter((i) => i.due === today());
+  const ask = open.filter((i) => !late.includes(i) && !due.includes(i) && followState(i)?.long);
+  const all = [...late, ...due, ...ask];
+  if (!all.length) return [];
+  return [{
+    key: `work-${today()}`,
+    title: [late.length && `逾期 ${late.length} 件`, due.length && `今天到期 ${due.length} 件`, ask.length && `該再追問 ${ask.length} 件`].filter(Boolean).join('、'),
+    body: all.slice(0, 3).map((i) => i.title).join('\n') + (all.length > 3 ? `\n還有 ${all.length - 3} 件` : ''),
+    open: () => goTo('home'),
+  }];
+}
+function checkReminders() {
+  if ($('#app').hidden || !remindSettings().on || !canNotify()) return;
+  const env = mode;
+  // 每次重新讀取：開了好幾個分頁時才不會重複提醒
+  const sent = readStore('reminded', {});
+  for (const r of dueReminders()) {
+    if (sent[r.key]) continue;
+    // 點通知時如果已經登出或換了環境，就只把視窗叫到前面
+    const shown = notify(r.title, r.body, r.key, () => {
+      if ($('#app').hidden || mode !== env) return;
+      document.querySelectorAll('dialog[open]').forEach((d) => d.close());
+      r.open();
+    });
+    if (shown) sent[r.key] = Date.now();
+  }
+  const keep = Object.entries(sent).filter(([, at]) => Date.now() - at < 60 * 864e5);
+  localStorage.setItem('reminded', JSON.stringify(Object.fromEntries(keep)));
+}
+setInterval(checkReminders, 60_000);
+
+function showRemind() {
+  const { on, time } = remindSettings();
+  remindForm.on.checked = on && canNotify();
+  remindForm.time.value = time;
+  $('#remind-test').hidden = !remindForm.on.checked;
+  $('#remind-status').textContent = !('Notification' in window) ? '這個瀏覽器不支援桌面通知。'
+    : Notification.permission === 'denied' ? '瀏覽器封鎖了這個網站的通知，請從網址列左邊的網站設定改為允許。' : '';
+}
+remindForm.addEventListener('submit', (e) => e.preventDefault());
+remindForm.on.addEventListener('change', async () => {
+  const on = remindForm.on.checked;
+  if (on && 'Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
+  localStorage.setItem('reminders', JSON.stringify({ ...remindSettings(), on: on && canNotify() }));
+  showRemind();
+  if (on && !canNotify() && !$('#remind-status').textContent) $('#remind-status').textContent = '沒有取得通知權限，提醒還沒開啟。';
+  checkReminders();
+});
+remindForm.time.addEventListener('change', () => {
+  if (!remindForm.time.value) return;
+  localStorage.setItem('reminders', JSON.stringify({ ...remindSettings(), time: remindForm.time.value }));
+});
+$('#remind-test').addEventListener('click', () => {
+  const ok = notify('提醒測試', '看得到這則，就表示提醒可以使用。', 'test');
+  $('#remind-status').textContent = ok ? '已送出。如果沒看到，請檢查 Windows 的通知設定和勿擾模式。' : '這個瀏覽器無法送出通知。';
+});
+
 /* ---------- 設定 ---------- */
 $('#open-trash').addEventListener('click', async () => {
   if (busy) return;
@@ -1597,6 +1682,7 @@ autoForm.addEventListener('submit', async (e) => {
 const passwordForm = $('#password-form');
 $('#open-settings').addEventListener('click', () => {
   passwordForm.reset();
+  showRemind();
   $('.error', passwordForm).textContent = '';
   call('GET', '/api/auto-backup').then(showAuto).catch((e) => { $('.error', autoForm).textContent = e.message; });
   $('#settings').showModal();

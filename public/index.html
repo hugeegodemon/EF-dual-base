@@ -103,6 +103,16 @@
     <button id="open-trash" class="secondary">打開回收桶</button>
   </section>
   <section>
+    <h3>桌面提醒</h3>
+    <form id="remind-form">
+      <label class="tick-line"><input type="checkbox" name="on"> 在這個瀏覽器顯示提醒</label>
+      <label class="field"><span>每天提醒待確認事項的時間</span><input name="time" type="time" required></label>
+      <p class="hint">工作：每天一則，整理逾期、今天到期和該再追問的事項。私人：活動剩不到一天時提醒一次。網站要開著並登入，而且只提醒目前的環境。</p>
+      <p class="hint" id="remind-status" role="status"></p>
+      <button type="button" class="secondary" id="remind-test">試發一則</button>
+    </form>
+  </section>
+  <section>
     <h3>每天自動備份</h3>
     <form id="auto-form">
       <label class="tick-line"><input type="checkbox" name="enabled"> 啟用自動備份</label>
