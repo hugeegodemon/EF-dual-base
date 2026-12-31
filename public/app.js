@@ -21,6 +21,7 @@ const NAV = {
     { key: 'games', name: '遊戲', icon: 'game', title: '遊戲帳號', label: '組帳號' },
     { key: 'tasks', name: '每日', icon: 'daily', title: '每日任務', label: '項未完成' },
     { key: 'events', name: '活動', icon: 'event', title: '活動倒數', label: '項倒數中' },
+    { key: 'stocks', name: '股票', icon: 'stock', title: '股票', label: '檔自選股' },
   ],
 };
 const TRASH_PAGE = { key: 'trash', title: '回收桶', label: '筆資料' }; // 從「設定」進入
@@ -139,7 +140,8 @@ setInterval(() => { if (!$('#login').hidden) tick(); }, 1000);
 /* ---------- 狀態 ---------- */
 let mode = localStorage.getItem('mode') === 'private' ? 'private' : 'work';
 let items = [];
-const lists = { games: [], tasks: [], events: [] };
+const lists = { games: [], tasks: [], events: [], stocks: [] };
+let stockInfo = { rate: null, hasKey: false, problems: [] };
 let trash = [];
 let revealed = null; // 編輯區目前顯示的解密內容
 let selected = null; // null 代表正在新增
@@ -193,6 +195,7 @@ function showLogin(setup, message = '') {
   lists.games = [];
   lists.tasks = [];
   lists.events = [];
+  lists.stocks = [];
   trash = [];
   revealed = null;
   document.querySelectorAll('.sheet').forEach((d) => d.close());
@@ -244,12 +247,13 @@ async function enter() {
   $('#app').hidden = false;
 }
 async function fetchData(next) {
-  const [loaded, games, tasks, events] = await Promise.all([
+  const [loaded, games, tasks, events, stocks] = await Promise.all([
     call('GET', `/api/items?mode=${next}`),
-    ...(next === 'private' ? ['games', 'tasks', 'events'].map((t) => call('GET', `/api/${t}`)) : []),
+    ...(next === 'private' ? ['games', 'tasks', 'events', 'stocks'].map((t) => call('GET', `/api/${t}`)) : []),
   ]);
   items = loaded;
   Object.assign(lists, { games: games ?? [], tasks: tasks ?? [], events: events ?? [] });
+  takeStocks(stocks ?? { rows: [] });
 }
 async function load(next) {
   await fetchData(next);
@@ -283,7 +287,7 @@ function renderBoard() {
   const album = filter.status === 'album';
   const total = { open: open.length, done: items.length - open.length, all: items.length, album: items.reduce((n, i) => n + i.images.length, 0),
     games: lists.games.length, tasks: lists.tasks.filter((t) => !taskDone(t)).length,
-    events: lists.events.filter((e) => eventState(e).key !== 'ended').length, trash: trash.length,
+    events: lists.events.filter((e) => eventState(e).key !== 'ended').length, trash: trash.length, stocks: lists.stocks.length,
     people: new Set(open.map((i) => i.contact).filter(Boolean)).size };
   $('#board-title').textContent = page.title;
   $('#tally').textContent = pad(total[page.key]);
@@ -354,6 +358,7 @@ function renderNav() {
         if (kind() !== before) { selected = null; renderPanel(); }
         renderBoard();
         $('.board').scrollTop = 0;
+        pollStocks();
       },
     }, icon(n.icon), h('span', {}, n.name))));
   }
@@ -422,6 +427,7 @@ function moveItem(id, beforeId, afterId) {
       const saved = await call('GET', table === 'items' ? `/api/items?mode=${from}` : `/api/${table}`).catch(() => null);
       if (!saved || mode !== from || $('#app').hidden) return;
       if (table === 'items') items = saved;
+      else if (table === 'stocks') takeStocks(saved);
       else lists[table] = saved;
       renderBoard();
     });
@@ -525,6 +531,7 @@ function getDraft() {
 
 function renderPanel() {
   revealed = null;
+  if (kind() === 'stocks') { renderStockPanel(); return; }
   if (kind() !== 'items') { renderRecordPanel(); return; }
   const M = MODES[mode];
   const item = items.find((i) => i.id === selected);
@@ -704,7 +711,7 @@ async function refreshTrash(alsoData = false) {
   if (filter.status === 'trash') trash = await call('GET', `/api/trash?mode=${from}`);
   if (!$('#app').hidden) renderBoard();
 }
-const TABLE_NAMES = { games: '遊戲帳號', tasks: '任務', events: '活動' };
+const TABLE_NAMES = { games: '遊戲帳號', tasks: '任務', events: '活動', stocks: '股票' };
 function renderTrash() {
   const q = filter.q.trim().toLowerCase();
   const act = (path) => async () => {
@@ -828,6 +835,7 @@ function gripFor(row, name) {
     onpointerdown: startDrag, onkeydown: (e) => moveByKey(e, row) }, icon('grip'));
 }
 function renderRecords() {
+  if (kind() === 'stocks') { renderStocks(); return; }
   const table = kind();
   const page = PAGES[table];
   const q = filter.q.trim().toLowerCase();
@@ -1057,6 +1065,296 @@ async function saveRecord(formEl, table, rec, key) {
     busy = false;
     formEl.inert = false;
   }
+}
+
+/* ---------- 股票 ---------- */
+function takeStocks({ rows, ...info }) {
+  lists.stocks = rows;
+  stockInfo = { ...stockInfo, ...info };
+}
+let polling = false;
+async function pollStocks() {
+  const ready = () => !$('#app').hidden && kind() === 'stocks';
+  if (polling || !ready() || document.hidden || !lists.stocks.length) return;
+  polling = true;
+  try {
+    const fresh = await call('POST', '/api/stocks/refresh');
+    if (!ready() || $('.row.dragging')) return;
+    // 更新途中可能新增、刪除或排序過，只取報價，不覆蓋清單
+    const byId = new Map(fresh.rows.map((r) => [r.id, r]));
+    takeStocks({ ...fresh, rows: lists.stocks.map((r) => ({ ...r, ...byId.get(r.id), position: r.position })) });
+    renderBoard();
+  } catch (e) { if (ready()) toast(e.message, true); } finally { polling = false; }
+}
+setInterval(pollStocks, 60_000);
+document.addEventListener('visibilitychange', pollStocks);
+
+const digits = (n, max) => n.toLocaleString('zh-TW', { minimumFractionDigits: 0, maximumFractionDigits: max });
+const priceText = (n) => (n == null ? '－' : n.toLocaleString('zh-TW', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+const isUs = (r) => r.market === 'us';
+const money = (n, us) => `${n < 0 ? '−' : ''}${us ? `US$${priceText(Math.abs(n))}` : `NT$${digits(Math.abs(n), 0)}`}`;
+// 台灣習慣：漲紅跌綠，另外用箭頭表示，不只靠顏色
+function delta(value, text) {
+  const dir = Math.abs(value) < 1e-9 ? 'flat' : value > 0 ? 'up' : 'down';
+  return h('span', { className: `delta ${dir}` }, h('i', { 'aria-label': { up: '漲', down: '跌', flat: '持平' }[dir] }, { up: '▲', down: '▼', flat: '－' }[dir]), text);
+}
+const percent = (n) => `${priceText(Math.abs(n) * 100)}%`;
+const change = (r) => (r.price && r.prev ? r.price - r.prev : null);
+const profit = (r) => (r.price ?? 0) * r.shares - r.cost;
+
+function sparkline(points) {
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('viewBox', '0 0 90 30');
+  svg.setAttribute('class', 'spark');
+  svg.setAttribute('aria-hidden', 'true');
+  if (points.length > 1) {
+    const lo = Math.min(...points);
+    const span = Math.max(...points) - lo || 1;
+    s('path', { d: points.map((p, i) => `${i ? 'L' : 'M'}${(2 + (i / (points.length - 1)) * 86).toFixed(1)} ${(27 - ((p - lo) / span) * 24).toFixed(1)}`).join('') }, svg);
+  }
+  return svg;
+}
+
+function renderStocks() {
+  const q = filter.q.trim().toLowerCase();
+  const all = [...lists.stocks].sort((a, b) => a.position - b.position);
+  const rows = all.filter((r) => !q || r.symbol.toLowerCase().includes(q) || r.name.toLowerCase().includes(q));
+  if (!rows.length) {
+    $('#list').replaceChildren(h('li', { className: 'empty' }, q ? '沒有符合條件的股票。' : '還沒有自選股，從「新增股票」加入第一檔。'));
+    return;
+  }
+  $('#list').replaceChildren(
+    ...(q ? [] : [renderHoldings(all)]),
+    ...rows.map((r) => {
+      const c = change(r);
+      return h('li', { className: `row${selected === r.id ? ' selected' : ''}`, 'data-id': r.id },
+        gripFor(r, r.name),
+        h('button', { className: 'open stock', onclick: () => select(r.id) },
+          h('span', { className: 'text' }, h('b', {}, r.name), h('span', { className: 'preview' }, r.symbol)),
+          sparkline(r.spark),
+          h('span', { className: 'quote' }, h('b', {}, priceText(r.price)), c != null && delta(c, percent(c / r.prev))),
+          r.shares > 0 && h('span', { className: 'holding' },
+            h('span', {}, `${digits(r.shares, 4)} 股`), h('b', {}, money(r.shares * (r.price ?? 0), isUs(r))),
+            delta(profit(r), `${money(Math.abs(profit(r)), isUs(r))}（${percent(profit(r) / r.cost)}）`))));
+    }),
+    h('li', { className: 'sources' },
+      ...stockInfo.problems.map((p) => h('p', { className: 'error' }, p)),
+      h('p', {}, '報價可能延遲，僅供參考。損益沒有計入股利、賣出時的手續費和交易稅，走勢沒有還原除權息。'),
+      h('p', {}, '台股：臺灣證券交易所、櫃買中心。美股：Twelve Data。匯率：',
+        h('a', { href: 'https://www.exchangerate-api.com', target: '_blank', rel: 'noreferrer' }, 'Rates By Exchange Rate API'),
+        stockInfo.rate ? `，1 美元 = ${digits(stockInfo.rate.rate, 2)} 台幣。` : '。')));
+}
+function renderHoldings(all) {
+  const sum = (rows) => rows.reduce((t, r) => ({
+    value: t.value + r.shares * (r.price ?? 0), cost: t.cost + r.cost, realized: t.realized + r.realized, day: t.day + r.shares * (change(r) ?? 0),
+  }), { value: 0, cost: 0, realized: 0, day: 0 });
+  const touched = all.filter((r) => r.shares > 0 || r.realized !== 0);
+  if (!touched.length) return h('li', { className: 'sum-hint' }, '點一檔股票記錄買進，就會在這裡顯示市值和損益。');
+  const tw = sum(touched.filter((r) => !isUs(r)));
+  const us = sum(touched.filter(isUs));
+  const block = (title, t, foreign) => h('div', { className: 'sum' },
+    h('h2', {}, title),
+    h('b', {}, money(t.value, foreign)),
+    h('dl', {},
+      h('dt', {}, '未實現'), h('dd', {}, delta(t.value - t.cost, money(Math.abs(t.value - t.cost), foreign) + (t.cost ? `（${percent((t.value - t.cost) / t.cost)}）` : ''))),
+      h('dt', {}, '單日'), h('dd', {}, delta(t.day, money(Math.abs(t.day), foreign))),
+      t.realized !== 0 && h('dt', {}, '已實現'), t.realized !== 0 && h('dd', {}, delta(t.realized, money(Math.abs(t.realized), foreign)))));
+  const blocks = [];
+  const hasTw = touched.some((r) => !isUs(r));
+  const hasUs = touched.some(isUs);
+  if (hasTw) blocks.push(block('台股市值', tw, false));
+  if (hasUs) blocks.push(block('美股市值', us, true));
+  const rate = stockInfo.rate?.rate;
+  if (hasTw && hasUs && rate) {
+    blocks.push(h('div', { className: 'sum total' }, h('h2', {}, '合計（換算台幣）'), h('b', {}, money(tw.value + us.value * rate, false)),
+      h('p', {}, '美股以目前匯率換算，未計入匯差。')));
+  }
+  return h('li', { className: 'sums' }, ...blocks);
+}
+
+/* 走勢圖：單一線條，滑過或用左右鍵看每天的收盤價 */
+function priceChart(prices) {
+  const box = h('div', { className: 'chart' });
+  const draw = (months) => {
+    const from = new Date();
+    from.setMonth(from.getMonth() - months);
+    const data = prices.filter((p) => p.date >= ymd(from));
+    const tabs = h('div', { className: 'ranges', role: 'group', 'aria-label': '期間' }, [1, 3, 6].map((m) =>
+      h('button', { type: 'button', 'aria-pressed': String(m === months), onclick: () => draw(m) }, `${m} 個月`)));
+    if (data.length < 2) {
+      box.replaceChildren(tabs, h('p', { className: 'hint' }, '走勢資料還在補，台股每檔大約需要 20 秒，稍後再打開就會出現。'));
+      return;
+    }
+    const [W, H, L, T, B] = [340, 170, 46, 10, 146];
+    const closes = data.map((p) => p.close);
+    let lo = Math.min(...closes);
+    let hi = Math.max(...closes);
+    const step = [1, 2, 2.5, 5, 10].map((k) => k * 10 ** Math.floor(Math.log10((hi - lo || hi * 0.02) / 3))).find((k) => (hi - lo || hi * 0.02) / k <= 4);
+    lo = Math.floor(lo / step) * step;
+    hi = Math.max(Math.ceil(hi / step) * step, lo + step);
+    const x = (i) => L + (i / (data.length - 1)) * (W - L - 8);
+    const y = (v) => B - ((v - lo) / (hi - lo)) * (B - T);
+    const svg = document.createElementNS(SVG, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', `${data[0].date} 到 ${data.at(-1).date} 收盤價，從 ${priceText(closes[0])} 到 ${priceText(closes.at(-1))}`);
+    for (let v = lo; v <= hi + step / 2; v += step) {
+      s('line', { x1: L, x2: W - 8, y1: y(v), y2: y(v), class: 'grid' }, svg);
+      s('text', { x: L - 6, y: y(v) + 4, 'text-anchor': 'end' }, svg).textContent = digits(v, 2);
+    }
+    [0, Math.floor((data.length - 1) / 2), data.length - 1].forEach((i, n) => {
+      s('text', { x: x(i), y: H - 6, 'text-anchor': ['start', 'middle', 'end'][n] }, svg).textContent = md(data[i].date);
+    });
+    s('path', { d: data.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(p.close).toFixed(1)}`).join(''), class: 'price-line' }, svg);
+    const cross = s('line', { y1: T, y2: B, class: 'cross' }, svg);
+    const dot = s('circle', { r: 5, class: 'dot' }, svg);
+    const read = h('p', { className: 'readout', 'aria-live': 'polite' });
+    let at = data.length - 1;
+    const point = (i, active = true) => {
+      at = Math.max(0, Math.min(data.length - 1, i));
+      cross.setAttribute('visibility', active ? 'visible' : 'hidden');
+      for (const k of ['x1', 'x2']) cross.setAttribute(k, x(at));
+      dot.setAttribute('cx', x(at));
+      dot.setAttribute('cy', y(closes[at]));
+      const diff = closes[at] - closes[0];
+      read.replaceChildren(`${data[at].date.replaceAll('-', '.')}　收盤 `, h('b', {}, priceText(closes[at])), '　期間 ', delta(diff, percent(diff / closes[0])));
+    };
+    const plot = h('div', { className: 'plot', tabIndex: 0,
+      onpointermove: (e) => { const r = svg.getBoundingClientRect(); point(Math.round((((e.clientX - r.left) / r.width) * W - L) / (W - L - 8) * (data.length - 1))); },
+      onpointerleave: () => point(data.length - 1, false),
+      onblur: () => point(data.length - 1, false),
+      onkeydown: (e) => {
+        if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+        e.preventDefault();
+        point(at + (e.key === 'ArrowLeft' ? -1 : 1));
+      } }, svg);
+    point(at, false);
+    const table = h('details', {}, h('summary', {}, '用表格看'), h('table', {}, h('tbody', {}, [...data].reverse().map((p) =>
+      h('tr', {}, h('td', {}, p.date), h('td', {}, priceText(p.close)))))));
+    box.replaceChildren(tabs, read, plot, table);
+  };
+  draw(3);
+  return box;
+}
+
+function stockPanelHead(title, showNew) {
+  return h('header', { className: 'panel-head' }, h('h2', {}, title),
+    showNew && h('button', { className: 'to-new', onclick: () => select(null) }, '新增股票'),
+    h('button', { className: 'close', 'aria-label': '關閉', onclick: closePanel }, icon('x')));
+}
+// 送出表單的共同流程；成功時執行 done
+function submitting(formEl, work) {
+  formEl.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (busy) return;
+    busy = true;
+    formEl.inert = true;
+    try { await work(); } catch (err) { toast(err.message, true); } finally { busy = false; formEl.inert = false; }
+  });
+  return formEl;
+}
+const labelled = (label, el) => h('label', { className: 'field' }, h('span', {}, label), el);
+
+function renderStockPanel() {
+  const row = lists.stocks.find((r) => r.id === selected);
+  if (!row) {
+    const symbol = h('input', { maxLength: 10, required: true, autocomplete: 'off', spellcheck: false, placeholder: '例如 2330' });
+    const market = h('select', { onchange: () => { symbol.placeholder = market.value === 'us' ? '例如 AAPL' : '例如 2330'; keyBox.hidden = market.value !== 'us'; } },
+      h('option', { value: 'tw' }, '台股'), h('option', { value: 'us' }, '美股'));
+    const keyBox = usKeyBox();
+    keyBox.hidden = true;
+    const formEl = submitting(h('form', {}, h('div', { className: 'pair' }, labelled('市場', market), labelled('股票代號', symbol)),
+      h('div', { className: 'actions' }, h('button', { className: 'primary' }, h('span', {}, '新增股票'), icon('plus')))), async () => {
+      const added = await call('POST', '/api/stocks', { market: market.value, symbol: symbol.value });
+      if ($('#app').hidden || kind() !== 'stocks') return;
+      putRecord('stocks', added);
+      selected = added.id;
+      renderBoard();
+      renderPanel();
+      toast(`已加入 ${added.name}`);
+    });
+    $('#panel').replaceChildren(stockPanelHead('新增股票'), formEl, keyBox);
+    return;
+  }
+  $('#panel').replaceChildren(stockPanelHead(`${row.name}　${row.symbol}`, true), h('p', { className: 'hint' }, '載入中…'));
+  $('#panel').scrollTop = 0;
+  call('GET', `/api/stocks/${row.id}`).then((d) => {
+    if (selected === row.id && kind() === 'stocks' && !$('#app').hidden) showStock(d);
+  }).catch((e) => toast(e.message, true));
+}
+
+function usKeyBox() {
+  const key = h('input', { type: 'password', autocomplete: 'off', spellcheck: false, maxLength: 80, required: true });
+  const formEl = submitting(h('form', {}, labelled('API 金鑰', key), h('button', { className: 'secondary' }, '儲存金鑰')), async () => {
+    await call('POST', '/api/stocks/key', { key: key.value.trim() });
+    stockInfo.hasKey = true;
+    toast('金鑰可以使用，已儲存');
+    const fresh = usKeyBox();
+    box.replaceWith(fresh);
+    pollStocks();
+  });
+  const box = h('details', { className: 'key-box', open: !stockInfo.hasKey },
+    h('summary', {}, stockInfo.hasKey ? '美股金鑰已設定，要更換請點這裡' : '看美股要先設定免費金鑰'),
+    h('p', { className: 'hint' }, '到 ', h('a', { href: 'https://twelvedata.com/pricing', target: '_blank', rel: 'noreferrer' }, 'Twelve Data'),
+      ' 註冊免費方案，把帳戶裡的 API Key 貼到這裡。免費額度是每分鐘 8 次、每天 800 次。'),
+    formEl);
+  return box;
+}
+
+function showStock(d) {
+  const us = isUs(d);
+  const c = change(d);
+  const reload = (next) => { putRecord('stocks', next); renderBoard(); showStock(next); };
+  const side = h('select', {}, h('option', { value: 'buy' }, '買進'), h('option', { value: 'sell' }, '賣出'));
+  const date = h('input', { type: 'date', required: true, max: today(), value: today() });
+  const shares = h('input', { type: 'number', min: 0, step: 'any', required: true, inputMode: 'decimal' });
+  const price = h('input', { type: 'number', min: 0, step: 'any', required: true, inputMode: 'decimal' });
+  const fee = h('input', { type: 'number', min: 0, step: 'any', inputMode: 'decimal', placeholder: '0' });
+  const tradeForm = submitting(h('form', {},
+    h('div', { className: 'pair' }, labelled('類型', side), labelled('日期', date)),
+    h('div', { className: 'pair' }, labelled(us ? '股數' : '股數（1 張 = 1000 股）', shares), labelled(us ? '每股價格（美元）' : '每股價格', price)),
+    labelled('手續費和稅（可不填）', fee),
+    h('button', { className: 'primary' }, h('span', {}, '記錄這筆'), icon('plus'))), async () => {
+    reload(await call('POST', `/api/stocks/${d.id}/trades`, { side: side.value, date: date.value, shares: shares.value, price: price.value, fee: fee.value || 0 }));
+    toast('已記錄');
+  });
+  $('#panel').replaceChildren(
+    stockPanelHead(`${d.name}　${d.symbol}`, true),
+    h('div', { className: 'stock-detail' },
+      h('p', { className: 'big-price' }, h('b', {}, priceText(d.price)), c != null && delta(c, `${priceText(Math.abs(c))}（${percent(c / d.prev)}）`),
+        h('span', {}, d.time ? `${d.time.replaceAll('-', '.')}${d.time.length > 10 ? '' : ' 收盤或最近成交'}` : '還沒有報價')),
+      priceChart(d.prices),
+      (d.shares > 0 || d.realized !== 0) && h('dl', { className: 'facts' },
+        h('dt', {}, '持有'), h('dd', {}, `${digits(d.shares, 4)} 股`),
+        d.shares > 0 && h('dt', {}, '平均成本'), d.shares > 0 && h('dd', {}, priceText(d.cost / d.shares)),
+        d.shares > 0 && h('dt', {}, '市值'), d.shares > 0 && h('dd', {}, money(d.shares * (d.price ?? 0), us)),
+        d.shares > 0 && h('dt', {}, '未實現損益'), d.shares > 0 && h('dd', {}, delta(profit(d), `${money(Math.abs(profit(d)), us)}（${percent(profit(d) / d.cost)}）`)),
+        d.realized !== 0 && h('dt', {}, '已實現損益'), d.realized !== 0 && h('dd', {}, delta(d.realized, money(Math.abs(d.realized), us)))),
+      h('h3', {}, '記錄買賣'),
+      h('p', { className: 'hint' }, '只是記錄，不會連到券商或下單。'),
+      tradeForm,
+      d.trades.length > 0 && h('h3', {}, '買賣紀錄'),
+      d.trades.length > 0 && h('ul', { className: 'trades' }, d.trades.map((t) => h('li', {},
+        h('span', {}, h('b', {}, t.side === 'buy' ? '買進' : '賣出'), `　${t.date.replaceAll('-', '.')}`),
+        h('span', {}, `${digits(t.shares, 4)} 股 × ${priceText(t.price)}${t.fee ? `，費用 ${digits(t.fee, 2)}` : ''}`),
+        armed(h('button', { type: 'button', className: 'chip' }, '刪除'), '確定刪除', async () => {
+          try {
+            await call('DELETE', `/api/trades/${t.id}`);
+            const next = await call('GET', `/api/stocks/${d.id}`);
+            if (selected === d.id && kind() === 'stocks') reload(next);
+          } catch (e) { toast(e.message, true); }
+        })))),
+      armed(h('button', { type: 'button', className: 'danger' }, '從自選股移除'), '再按一次移除', async () => {
+        try {
+          await call('DELETE', `/api/stocks/${d.id}`);
+          lists.stocks = lists.stocks.filter((r) => r.id !== d.id);
+          selected = null;
+          closePanel();
+          renderBoard();
+          renderPanel();
+          deletedToast('stocks', d.id);
+        } catch (e) { toast(e.message, true); }
+      })));
 }
 
 /* ---------- 設定 ---------- */

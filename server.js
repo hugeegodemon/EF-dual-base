@@ -10,6 +10,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { createStocks } from './stocks.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const arg = (name, fallback) => {
@@ -321,9 +322,11 @@ RECORDS.events = {
   },
 };
 
+const stocks = createStocks({ db, HttpError, transaction, readJson, send });
+
 /* ---------- 回收桶：保留 30 天 ---------- */
 const TRASH_MS = 30 * 24 * 60 * 60 * 1000;
-const TRASHABLE = { items: 'title', games: 'game', tasks: 'title', events: 'title' };
+const TRASHABLE = { items: 'title', games: 'game', tasks: 'title', events: 'title', stocks: 'name' };
 const toTrash = (table, id) => db.prepare(`UPDATE ${table} SET deleted = ? WHERE id = ?`).run(Date.now(), id);
 function listTrash(mode) {
   const tables = mode === 'private' ? Object.keys(TRASHABLE) : ['items'];
@@ -525,7 +528,7 @@ async function api(req, res, url) {
     listTrash(mode).forEach((r) => destroy(r.table, r.id));
     return send(res, 200, {});
   }
-  const bin = /^\/api\/trash\/(items|games|tasks|events)\/(\d+)(\/restore)?$/.exec(url.pathname);
+  const bin = /^\/api\/trash\/(items|games|tasks|events|stocks)\/(\d+)(\/restore)?$/.exec(url.pathname);
   if (bin) {
     const [, table, id, restore] = bin;
     if (restore && req.method === 'POST') {
@@ -538,6 +541,8 @@ async function api(req, res, url) {
       return send(res, 200, {});
     }
   }
+
+  if (await stocks.handle(req, res, url)) return;
 
   const rec = /^\/api\/(games|tasks|events)(?:\/(\d+)(\/secret)?)?$/.exec(url.pathname);
   if (rec) {
@@ -577,7 +582,7 @@ async function api(req, res, url) {
 
   if (route === 'PUT /api/order') {
     const { ids, table = 'items' } = await readJson(req);
-    if (!['items', 'games', 'tasks'].includes(table)) throw new HttpError(400, '資料格式不正確');
+    if (!['items', 'games', 'tasks', 'stocks'].includes(table)) throw new HttpError(400, '資料格式不正確');
     if (!Array.isArray(ids) || !ids.every(Number.isSafeInteger)) throw new HttpError(400, '資料格式不正確');
     const update = db.prepare(`UPDATE ${table} SET position = ? WHERE id = ?`);
     transaction(() => ids.forEach((id, i) => update.run(i, id)));
