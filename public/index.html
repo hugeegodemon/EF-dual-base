@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>我的據點</title>
+<link rel="icon" href="/icon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@125,500..900&family=Noto+Sans+TC:wght@400;500;700;900&display=swap">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body data-mode="work">
+
+<!-- 登入 -->
+<main id="login" class="login" hidden>
+  <section class="stage" aria-hidden="true">
+    <svg class="contours" preserveAspectRatio="xMidYMid slice"></svg>
+    <svg id="dial" class="dial" viewBox="-220 -220 440 440"></svg>
+    <div class="clock"><b id="clock-time"></b><span id="clock-date"></span></div>
+    <div class="stage-word"><span id="stage-word"></span></div>
+    <i class="tri"></i>
+  </section>
+
+  <section class="gate">
+    <div class="brand"><img src="/icon.svg" alt="" width="36" height="36"><span>我的據點</span></div>
+    <form id="login-form">
+      <h1 id="login-title">登入</h1>
+      <p id="login-hint" class="hint" hidden>第一次使用，請先設定你的帳號和密碼。</p>
+
+      <fieldset class="modes">
+        <legend>選擇環境</legend>
+        <label><input type="radio" name="mode" value="work" checked>
+          <svg viewBox="0 0 24 24"><use href="#i-work"/></svg><b>工作模式</b><span>待確認事項</span></label>
+        <label><input type="radio" name="mode" value="private">
+          <svg viewBox="0 0 24 24"><use href="#i-private"/></svg><b>私人模式</b><span>私人筆記</span></label>
+      </fieldset>
+
+      <label class="field credential"><span>帳號</span><input name="name" autocomplete="username" maxlength="50" required></label>
+      <label class="field credential"><span>密碼</span><input name="password" type="password" autocomplete="current-password" maxlength="200" required></label>
+      <label class="field" id="again-field" hidden><span>再輸入一次密碼</span><input name="again" type="password" autocomplete="new-password" maxlength="200"></label>
+      <p id="login-error" class="error" role="alert"></p>
+      <button class="primary" id="login-submit"><span>登入</span><svg viewBox="0 0 24 24"><use href="#i-arrow"/></svg></button>
+    </form>
+  </section>
+</main>
+
+<!-- 主畫面 -->
+<div id="app" class="app" hidden>
+  <nav class="rail" aria-label="主選單">
+    <img class="rail-logo" src="/icon.svg" alt="我的據點" width="32" height="32">
+    <b id="env" class="rail-env"></b>
+    <div id="nav" class="nav"></div>
+    <button id="rail-new" class="rail-new"><svg viewBox="0 0 24 24"><use href="#i-plus"/></svg><span>新增</span></button>
+    <button id="switch"><svg viewBox="0 0 24 24"><use href="#i-swap"/></svg><span>切換環境</span></button>
+    <button id="logout" class="rail-out"><svg viewBox="0 0 24 24"><use href="#i-out"/></svg><span>登出</span></button>
+  </nav>
+
+  <main class="board">
+    <header class="banner">
+      <svg class="contours" aria-hidden="true" preserveAspectRatio="xMidYMid slice"></svg>
+      <h1 id="board-title"></h1>
+      <p class="tally"><b id="tally"></b><span id="tally-label"></span></p>
+      <i class="tri" aria-hidden="true"></i>
+    </header>
+    <div id="days" class="days" role="group" aria-label="依期限篩選"></div>
+    <div class="tools">
+      <select id="sort" aria-label="排序方式"><option value="custom">自訂順序</option><option value="due">依期限</option></select>
+      <input id="search" type="search" placeholder="搜尋" aria-label="搜尋">
+    </div>
+    <ul id="list" class="list"></ul>
+  </main>
+
+  <aside id="panel" class="panel" aria-label="編輯區"></aside>
+</div>
+
+<dialog id="viewer" class="viewer"><img alt="">
+  <button class="shut" aria-label="關閉"><svg viewBox="0 0 24 24"><use href="#i-x"/></svg></button>
+  <button class="prev" aria-label="上一張"><svg viewBox="0 0 24 24"><use href="#i-arrow"/></svg></button>
+  <button class="next" aria-label="下一張"><svg viewBox="0 0 24 24"><use href="#i-arrow"/></svg></button>
+  <span class="count" aria-live="polite"></span></dialog>
+<div id="toast" class="toast" role="status"></div>
+
+<svg hidden>
+  <symbol id="i-work" viewBox="0 0 24 24"><path d="M3 4h5V2h8v2h5v18H3zm3 3v12h12V7h-2v2H8V7zm2 7 2-2 2 2 4-4 2 2-6 6z"/></symbol>
+  <symbol id="i-private" viewBox="0 0 24 24"><path d="M6 9V7a6 6 0 0 1 12 0v2h3v13H3V9zm3 0h6V7a3 3 0 0 0-6 0zm1.500 4v5h3v-5z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M10.500 3h3v7.500H21v3h-7.500V21h-3v-7.500H3v-3h7.500z"/></symbol>
+  <symbol id="i-out" viewBox="0 0 24 24"><path d="M3 3h10v3H6v12h7v3H3zm12 4 6 5-6 5v-3.500H9v-3h6z"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M13 4l8 8-8 8v-5H3V9h10z"/></symbol>
+  <symbol id="i-grip" viewBox="0 0 24 24"><path d="M7 4h4v4H7zm6 0h4v4h-4zM7 10h4v4H7zm6 0h4v4h-4zM7 16h4v4H7zm6 0h4v4h-4z"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M3 4h4v4H3zm6 0h12v4H9zM3 10h4v4H3zm6 0h12v4H9zM3 16h4v4H3zm6 0h12v4H9z"/></symbol>
+  <symbol id="i-note" viewBox="0 0 24 24"><path d="M4 2h16v13l-7 7H4zm3 4v3h10V6zm0 5v3h7v-3z"/></symbol>
+  <symbol id="i-swap" viewBox="0 0 24 24"><path d="M15 2l6 5-6 5V8.500H3v-3h12zM9 12v3.500h12v3H9V22l-6-5z"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M5 3l7 7 7-7 2 2-7 7 7 7-2 2-7-7-7 7-2-2 7-7-7-7z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M3 12l3-3 4 4 8-8 3 3-11 11z"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><path d="M2 4h20v16H2zm3 3v8l4-4 4 4 2-2 4 3V7zm9 1h3v3h-3z"/></symbol>
+</svg>
+</body>
+</html>
