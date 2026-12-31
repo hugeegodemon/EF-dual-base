@@ -17,6 +17,8 @@ const NAV = {
   private: [
     { key: 'all', name: '筆記', icon: 'note', title: '私人筆記', label: '則筆記' },
     { key: 'album', name: '相簿', icon: 'image', title: '相簿', label: '張圖片' },
+    { key: 'games', name: '遊戲', icon: 'game', title: '遊戲帳號', label: '組帳號' },
+    { key: 'tasks', name: '每日', icon: 'daily', title: '每日任務', label: '項未完成' },
   ],
 };
 const newFilter = (m) => ({ status: NAV[m][0].key, day: null, q: '' });
@@ -75,7 +77,7 @@ async function call(method, url, body, headers = {}) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     if (res.status === 401 && (choosing || !$('#app').hidden)) showLogin(false, '登入已過期，請重新登入');
-    throw new Error(data.error || '發生錯誤，請再試一次');
+    throw Object.assign(new Error(data.error || '發生錯誤，請再試一次'), { status: res.status });
   }
   return data;
 }
@@ -134,6 +136,8 @@ setInterval(() => { if (!$('#login').hidden) tick(); }, 1000);
 /* ---------- 狀態 ---------- */
 let mode = localStorage.getItem('mode') === 'private' ? 'private' : 'work';
 let items = [];
+const lists = { games: [], tasks: [] };
+let revealed = null; // 編輯區目前顯示的解密內容
 let selected = null; // null 代表正在新增
 let filter = { status: 'open', day: null, q: '' };
 let sort = localStorage.getItem('sort') === 'due' ? 'due' : 'custom';
@@ -142,7 +146,10 @@ let choosing = false; // 已登入，正在選擇環境
 let busy = false;
 // 沒存檔的內容依項目保留，切換時不會消失
 const drafts = new Map();
-const draftKey = () => selected ?? `new-${mode}`;
+// 目前頁面用的是哪一種資料
+const kind = () => (filter.status in lists ? filter.status : 'items');
+const current = () => (kind() === 'items' ? items : lists[kind()]);
+const draftKey = () => (kind() === 'items' ? selected ?? `new-${mode}` : `${kind()}-${selected ?? 'new'}`);
 
 function setMode(next) {
   mode = next;
@@ -179,6 +186,10 @@ function showLogin(setup, message = '') {
   setChoosing(false);
   needsSetup = setup;
   items = [];
+  lists.games = [];
+  lists.tasks = [];
+  revealed = null;
+  document.querySelectorAll('.sheet').forEach((d) => d.close());
   selected = null;
   drafts.clear();
   $('#list').replaceChildren();
@@ -225,9 +236,14 @@ async function enter() {
   $('#app').hidden = false;
 }
 async function load(next) {
-  const loaded = await call('GET', `/api/items?mode=${next}`);
+  const [loaded, games, tasks] = await Promise.all([
+    call('GET', `/api/items?mode=${next}`),
+    ...(next === 'private' ? [call('GET', '/api/games'), call('GET', '/api/tasks')] : []),
+  ]);
   setMode(next);
   items = loaded;
+  lists.games = games ?? [];
+  lists.tasks = tasks ?? [];
   selected = null;
   filter = newFilter(next);
   $('#search').value = '';
@@ -246,7 +262,7 @@ function visibleItems() {
     .filter((i) => !filter.day || (filter.day === 'overdue' ? isOverdue(i) : i.due === filter.day))
     .filter((i) => !q || [i.title, i.body, i.contact, i.answer].some((t) => t.toLowerCase().includes(q)))
     .sort((a, b) => a.done - b.done
-      || (a.done ? b.updated - a.updated : mode === 'work' && sort === 'custom' ? a.position - b.position : (a.due || '9').localeCompare(b.due || '9') || b.created - a.created));
+      || (a.done ? b.updated - a.updated : mode === 'private' || sort === 'custom' ? a.position - b.position : (a.due || '9').localeCompare(b.due || '9') || b.created - a.created));
 }
 
 function renderBoard() {
@@ -254,7 +270,8 @@ function renderBoard() {
   const open = items.filter((i) => !i.done);
   const page = NAV[mode].find((n) => n.key === filter.status);
   const album = filter.status === 'album';
-  const total = { open: open.length, done: items.length - open.length, all: items.length, album: items.reduce((n, i) => n + i.images.length, 0) };
+  const total = { open: open.length, done: items.length - open.length, all: items.length, album: items.reduce((n, i) => n + i.images.length, 0),
+    games: lists.games.length, tasks: lists.tasks.filter((t) => !taskDone(t)).length };
   $('#board-title').textContent = page.title;
   $('#tally').textContent = pad(total[page.key]);
   $('#tally-label').textContent = page.label;
@@ -266,8 +283,9 @@ function renderBoard() {
   $('#sort').value = sort;
   if (!$('#days').hidden) renderDays(open);
 
-  const rows = visibleItems();
   $('#list').classList.toggle('album', album);
+  if (kind() !== 'items') { renderRecords(); return; }
+  const rows = visibleItems();
   if (album && rows.some((i) => i.images.length)) { renderAlbum(rows); return; }
   if (album) rows.length = 0;
   $('#list').replaceChildren(...(rows.length ? rows.map(renderRow) : [h('li', { className: 'empty' }, emptyText())]));
@@ -310,9 +328,12 @@ function renderNav() {
     nav.replaceChildren(...NAV[mode].map((n) => h('button', {
       'data-key': n.key,
       onclick: () => {
+        if (busy) return;
+        const before = kind();
         filter.status = n.key;
         filter.day = null;
         closePanel();
+        if (kind() !== before) { selected = null; renderPanel(); }
         renderBoard();
         $('.board').scrollTop = 0;
       },
@@ -340,7 +361,7 @@ function renderRow(item) {
   ].filter(Boolean).join('　');
   const preview = item.done && item.answer ? `結果：${item.answer}` : item.body;
 
-  const sortable = work && sort === 'custom' && filter.status !== 'done';
+  const sortable = work ? sort === 'custom' && filter.status !== 'done' : true;
   return h('li', { className: `row${item.done ? ' done' : ''}${selected === item.id ? ' selected' : ''}`, 'data-id': item.id },
     sortable && (item.done ? h('span', { className: 'grip' }) : h('button', {
       className: 'grip', title: '拖曳排序', 'aria-label': `移動「${item.title}」，可用上下方向鍵`,
@@ -369,17 +390,22 @@ function renderRow(item) {
 let orderQueue = Promise.resolve();
 // 把 id 放到 beforeId 前面（或 afterId 後面）。篩選時沒顯示的項目也會保留相對位置
 function moveItem(id, beforeId, afterId) {
-  const ids = items.filter((i) => !i.done).sort((a, b) => a.position - b.position).map((i) => i.id);
+  const rows = current();
+  const table = kind();
+  const ids = [...rows].sort((a, b) => a.position - b.position).map((i) => i.id);
   const old = ids.join();
   ids.splice(ids.indexOf(id), 1);
   ids.splice(beforeId ? ids.indexOf(beforeId) : ids.indexOf(afterId) + 1, 0, id);
   if (ids.join() !== old) {
-    ids.forEach((x, n) => { items.find((i) => i.id === x).position = n; });
+    ids.forEach((x, n) => { rows.find((i) => i.id === x).position = n; });
     const from = mode;
-    orderQueue = orderQueue.then(() => call('PUT', '/api/order', { ids })).catch(async (e) => {
+    orderQueue = orderQueue.then(() => call('PUT', '/api/order', { table, ids })).catch(async (e) => {
       toast(`順序沒有存成功：${e.message}`, true);
-      const saved = await call('GET', `/api/items?mode=${from}`).catch(() => null);
-      if (saved && mode === from && !$('#app').hidden) { items = saved; renderBoard(); }
+      const saved = await call('GET', table === 'items' ? `/api/items?mode=${from}` : `/api/${table}`).catch(() => null);
+      if (!saved || mode !== from || $('#app').hidden) return;
+      if (table === 'items') items = saved;
+      else lists[table] = saved;
+      renderBoard();
     });
   }
   renderBoard();
@@ -480,6 +506,8 @@ function getDraft() {
 }
 
 function renderPanel() {
+  revealed = null;
+  if (kind() !== 'items') { renderRecordPanel(); return; }
   const M = MODES[mode];
   const item = items.find((i) => i.id === selected);
   const work = mode === 'work';
@@ -559,7 +587,7 @@ function renderPics() {
 }
 
 function addFiles(list) {
-  if (busy) return;
+  if (busy || kind() !== 'items') return;
   const ok = list.filter((f) => /^image\/(png|jpeg|webp|gif|avif)$/.test(f.type) && f.size <= MAX_IMAGE);
   if (ok.length < list.length) toast('有檔案沒加入：只支援 15 MB 以內的 PNG、JPG、WebP、GIF、AVIF', true);
   if (!ok.length) return;
@@ -568,7 +596,7 @@ function addFiles(list) {
 }
 document.addEventListener('paste', (e) => {
   const files = [...(e.clipboardData?.files ?? [])];
-  if ($('#app').hidden || !files.length) return;
+  if ($('#app').hidden || !files.length || kind() !== 'items') return;
   e.preventDefault();
   addFiles(files);
   openPanel();
@@ -643,6 +671,277 @@ async function remove(item) {
   } catch (e) { toast(e.message, true); }
 }
 
+/* ---------- 遊戲帳號與每日任務 ---------- */
+// 每日 04:00、每週一 04:00 重置
+function periodStart(repeat) {
+  const d = new Date();
+  if (d.getHours() < 4) d.setDate(d.getDate() - 1);
+  if (repeat === 'weekly') d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return d.setHours(4, 0, 0, 0);
+}
+const taskDone = (t) => t.done_at >= periodStart(t.repeat);
+let shownPeriod = periodStart('daily');
+function refreshPeriod() {
+  if (shownPeriod === periodStart('daily')) return;
+  shownPeriod = periodStart('daily');
+  if (!$('#app').hidden && kind() === 'tasks') renderBoard();
+}
+setInterval(refreshPeriod, 60_000);
+document.addEventListener('visibilitychange', refreshPeriod);
+
+const PAGES = {
+  games: { heading: '新增遊戲帳號', edit: '帳號內容', add: '新增帳號', name: (r) => r.game,
+    empty: '還沒有遊戲帳號，從「新增遊戲帳號」加入第一組。', search: ['game', 'server', 'nickname', 'uid', 'login'] },
+  tasks: { heading: '新增任務', edit: '任務內容', add: '新增任務', name: (r) => r.title,
+    empty: '還沒有任務，把每天要做的事加進來，時間到會自動重置。', search: ['title', 'game'] },
+};
+
+function gripFor(row, name) {
+  return h('button', { className: 'grip', title: '拖曳排序', 'aria-label': `移動「${name}」，可用上下方向鍵`,
+    onpointerdown: startDrag, onkeydown: (e) => moveByKey(e, row) }, icon('grip'));
+}
+function renderRecords() {
+  const table = kind();
+  const page = PAGES[table];
+  const q = filter.q.trim().toLowerCase();
+  const done = (r) => table === 'tasks' && taskDone(r);
+  const rows = lists[table]
+    .filter((r) => !q || page.search.some((k) => r[k].toLowerCase().includes(q)))
+    .sort((a, b) => done(a) - done(b) || a.position - b.position);
+  $('#list').replaceChildren(...(rows.length ? rows.map(table === 'games' ? renderGame : renderTask)
+    : [h('li', { className: 'empty' }, q ? '沒有符合條件的資料。' : page.empty)]));
+}
+
+async function copy(text, what) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`已複製${what}`);
+  } catch { toast('瀏覽器不允許複製，請打開內容手動複製', true); }
+}
+function renderGame(g) {
+  const chip = (label, value, onclick) => h('button', { className: 'chip', title: `複製${label}`, 'aria-label': `複製${label}`, onclick }, h('i', {}, label), value);
+  const sub = [g.server, g.nickname, drafts.has(`games-${g.id}`) && '尚未儲存'].filter(Boolean).join('　');
+  return h('li', { className: `row${selected === g.id ? ' selected' : ''}`, 'data-id': g.id },
+    gripFor(g, g.game),
+    h('div', { className: 'game' },
+      h('button', { className: 'open', onclick: () => select(g.id) }, h('span', { className: 'text' }, h('b', {}, g.game), sub && h('span', { className: 'preview' }, sub))),
+      h('div', { className: 'chips' },
+        g.login && chip('帳號', g.login, () => copy(g.login, '帳號')),
+        g.uid && chip('UID', g.uid, () => copy(g.uid, ' UID')),
+        g.secret && chip('密碼', '••••••', async () => {
+          try {
+            const s = await withVault(() => call('GET', `/api/games/${g.id}/secret`));
+            if (s?.password) await copy(s.password, '密碼');
+            else if (s) toast('這組帳號只有加密備註，沒有密碼');
+          } catch (e) { toast(e.message, true); }
+        }))));
+}
+function renderTask(t) {
+  const done = taskDone(t);
+  return h('li', { className: `row${done ? ' done' : ''}${selected === t.id ? ' selected' : ''}`, 'data-id': t.id },
+    done ? h('span', { className: 'grip' }) : gripFor(t, t.title),
+    h('button', { className: 'check', 'aria-pressed': String(done), 'aria-label': done ? `將「${t.title}」改回未完成` : `完成「${t.title}」`,
+      onclick: async () => {
+        try {
+          putRecord('tasks', await call('PATCH', `/api/tasks/${t.id}`, { done: !done }));
+          renderBoard();
+        } catch (e) { toast(e.message, true); }
+      } }, icon('check')),
+    h('button', { className: 'open', onclick: () => select(t.id) },
+      h('span', { className: `plate${t.repeat === 'weekly' ? '' : ' none'}` }, t.repeat === 'weekly' ? '每週' : '每日'),
+      h('span', { className: 'text' }, h('b', {}, t.title), t.game && h('span', { className: 'preview' }, t.game))));
+}
+function putRecord(table, row) {
+  const i = lists[table].findIndex((r) => r.id === row.id);
+  if (i < 0) lists[table].push(row);
+  else lists[table][i] = row;
+}
+
+// 需要解鎖時先問密碼，成功後重做一次；取消則回傳 null
+async function withVault(work) {
+  try { return await work(); } catch (e) { if (e.status !== 423) throw e; }
+  return (await askUnlock()) ? work() : null;
+}
+function askUnlock() {
+  const dialog = $('#unlock');
+  const f = $('form', dialog);
+  const error = $('.error', dialog);
+  f.reset();
+  error.textContent = '';
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise((resolve) => {
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      const button = $('.primary', f);
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        await call('POST', '/api/vault/unlock', { password: f.password.value });
+        resolve(true); // 不等 close 事件，背景分頁會延後觸發
+        dialog.close('ok');
+      } catch (err) {
+        error.textContent = err.message;
+        f.password.select();
+      } finally { button.disabled = false; }
+    };
+    dialog.onclose = () => { f.reset(); resolve(dialog.returnValue === 'ok'); };
+  });
+}
+
+function renderRecordPanel() {
+  const table = kind();
+  const page = PAGES[table];
+  const rec = lists[table].find((r) => r.id === selected);
+  const key = draftKey();
+  const names = [...new Set([...lists.games, ...lists.tasks].map((r) => r.game).filter(Boolean))];
+  $('#game-names').replaceChildren(...names.map((n) => h('option', { value: n })));
+  const draft = () => {
+    if (!drafts.has(key)) drafts.set(key, {});
+    return drafts.get(key);
+  };
+  const field = (name, label, el, fallback = '') => {
+    el.name = name;
+    el.value = drafts.get(key)?.[name] ?? rec?.[name] ?? fallback;
+    el.addEventListener('input', () => { draft()[name] = el.value; });
+    return h('label', { className: 'field' }, h('span', {}, label), el);
+  };
+  const text = (max, extra = {}) => h('input', { maxLength: max, autocomplete: 'off', ...extra });
+  const body = table === 'games' ? [
+    field('game', '遊戲', text(100, { required: true, list: 'game-names' })),
+    h('div', { className: 'pair' }, field('server', '伺服器', text(100)), field('nickname', '角色名稱', text(100))),
+    field('uid', 'UID', text(100)),
+    field('login', '登入帳號', text(200, { placeholder: 'Email、手機，或用哪個平台登入', spellcheck: false })),
+    secretBox(rec, draft, key),
+  ] : [
+    field('title', '任務', text(200, { required: true, placeholder: '例如：清體力' })),
+    h('div', { className: 'pair' },
+      field('game', '遊戲（可不填）', text(100, { list: 'game-names' })),
+      field('repeat', '重複', h('select', {}, h('option', { value: 'daily' }, '每日'), h('option', { value: 'weekly' }, '每週')), 'daily')),
+    h('p', { className: 'hint' }, '每日任務在凌晨 4 點重置，每週任務在週一凌晨 4 點重置。'),
+  ];
+  const formEl = h('form', { autocomplete: 'off', onsubmit: (e) => { e.preventDefault(); saveRecord(formEl, table, rec, key); } },
+    ...body,
+    h('div', { className: 'actions' },
+      h('button', { className: 'primary', id: 'save' }, h('span', {}, rec ? '儲存' : page.add), icon(rec ? 'check' : 'plus')),
+      rec && armed(h('button', { type: 'button', className: 'danger' }, '刪除'), '再按一次刪除', async () => {
+        if (busy) return;
+        try {
+          await call('DELETE', `/api/${table}/${rec.id}`);
+          lists[table] = lists[table].filter((r) => r.id !== rec.id);
+          drafts.delete(key);
+          selected = null;
+          closePanel();
+          renderBoard();
+          renderPanel();
+          toast('已刪除');
+        } catch (e) { toast(e.message, true); }
+      })));
+  $('#panel').replaceChildren(
+    h('header', { className: 'panel-head' },
+      h('h2', {}, rec ? page.edit : page.heading),
+      rec && h('button', { className: 'to-new', onclick: () => select(null) }, page.heading),
+      h('button', { className: 'close', 'aria-label': '關閉', onclick: closePanel }, icon('x'))),
+    formEl);
+  $('#panel').scrollTop = 0;
+}
+
+function secretBox(rec, draft, key) {
+  const box = h('div', { className: 'secret' });
+  const show = () => {
+    const values = drafts.get(key)?.secret ?? revealed ?? { password: '', note: '' };
+    const change = () => { draft().secret = { password: password.value, note: note.value }; };
+    const password = h('input', { type: 'password', maxLength: 500, autocomplete: 'new-password', spellcheck: false, value: values.password, oninput: change });
+    const note = h('textarea', { rows: 3, maxLength: 5000, value: values.note, placeholder: '備援碼、密保問題等', spellcheck: false, oninput: change });
+    const eye = h('button', { type: 'button', onclick: () => {
+      password.type = password.type === 'password' ? 'text' : 'password';
+      eye.textContent = password.type === 'password' ? '顯示' : '隱藏';
+    } }, '顯示');
+    box.replaceChildren(
+      h('label', { className: 'field' }, h('span', {}, '密碼（加密儲存）'), password),
+      h('div', { className: 'mini' }, eye,
+        h('button', { type: 'button', onclick: () => copy(password.value, '密碼') }, '複製'),
+        h('button', { type: 'button', onclick: () => {
+          if (password.value) { toast('要產生新密碼，請先清空密碼欄', true); return; }
+          password.value = randomPassword();
+          change();
+          if (password.type === 'password') eye.click();
+        } }, '產生密碼')),
+      h('label', { className: 'field' }, h('span', {}, '加密備註'), note));
+  };
+  if (!rec?.secret || drafts.get(key)?.secret) show();
+  else {
+    box.append(h('button', { type: 'button', className: 'locked', onclick: async () => {
+      try {
+        const s = await withVault(() => call('GET', `/api/games/${rec.id}/secret`));
+        if (!s || !box.isConnected) return;
+        revealed = s;
+        show();
+        // 畫面上的密碼也在 10 分鐘後收起來
+        setTimeout(() => { if (revealed === s && !drafts.get(key)?.secret) renderPanel(); }, 10 * 60 * 1000);
+      } catch (e) { toast(e.message, true); }
+    } }, icon('private'), h('b', {}, '查看密碼與加密備註'), h('span', {}, '需要先用登入密碼解鎖')));
+  }
+  return box;
+}
+function randomPassword() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#%*-_+';
+  let out = '';
+  while (out.length < 18) {
+    const [n] = crypto.getRandomValues(new Uint8Array(1));
+    if (n < 256 - (256 % chars.length)) out += chars[n % chars.length];
+  }
+  return out;
+}
+
+async function saveRecord(formEl, table, rec, key) {
+  if (busy) return;
+  busy = true;
+  formEl.inert = true;
+  const data = { ...drafts.get(key) };
+  if (!rec && data.secret && !data.secret.password && !data.secret.note) delete data.secret;
+  try {
+    const saved = await withVault(() => (rec ? call('PATCH', `/api/${table}/${rec.id}`, data) : call('POST', `/api/${table}`, data)));
+    if (!saved) { toast('沒有解鎖，內容尚未儲存', true); return; }
+    if ($('#app').hidden) return;
+    putRecord(table, saved);
+    drafts.delete(key);
+    if (!rec) closePanel();
+    renderBoard();
+    renderPanel();
+    toast(rec ? '已儲存' : '已新增');
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    busy = false;
+    formEl.inert = false;
+  }
+}
+
+/* ---------- 設定 ---------- */
+const passwordForm = $('#password-form');
+$('#open-settings').addEventListener('click', () => {
+  passwordForm.reset();
+  $('.error', passwordForm).textContent = '';
+  $('#settings').showModal();
+});
+document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => b.closest('dialog').close()));
+passwordForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const error = $('.error', passwordForm);
+  const button = $('button', passwordForm);
+  error.textContent = '';
+  if (passwordForm.next.value !== passwordForm.again.value) { error.textContent = '兩次輸入的新密碼不一樣'; return; }
+  button.disabled = true;
+  try {
+    await call('POST', '/api/password', { current: passwordForm.current.value, next: passwordForm.next.value });
+    passwordForm.reset();
+    $('#settings').close();
+    toast('密碼已修改，其他裝置需要重新登入');
+  } catch (err) { error.textContent = err.message; } finally { button.disabled = false; }
+});
+$('#settings-logout').addEventListener('click', () => $('#logout').click());
+
 /* ---------- 圖片放大 ---------- */
 const viewer = $('#viewer');
 const savedPics = (item) => (item?.images ?? []).map((i) => ({ src: `/api/images/${i.id}`, name: i.name }));
@@ -675,7 +974,7 @@ viewer.addEventListener('keydown', (e) => {
 
 /* ---------- 側欄 ---------- */
 $('#switch').addEventListener('click', () => { if (!busy) showSwitch(); });
-$('#rail-new').addEventListener('click', () => { select(null); $('#panel [name=title]')?.focus(); });
+$('#rail-new').addEventListener('click', () => { select(null); $('#panel input')?.focus(); });
 $('#logout').addEventListener('click', async () => {
   if (busy) return;
   try { await call('POST', '/api/logout'); showLogin(false); } catch (e) { toast(e.message, true); }
@@ -686,7 +985,7 @@ $('#sort').addEventListener('change', (e) => {
   renderBoard();
 });
 $('#search').addEventListener('input', (e) => { filter.q = e.target.value; renderBoard(); });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#viewer').open) closePanel(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) closePanel(); });
 
 /* ---------- 啟動 ---------- */
 setMode(mode);

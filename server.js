@@ -3,7 +3,10 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { promisify } from 'node:util';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -36,6 +39,18 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS images (
     id TEXT PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
     type TEXT NOT NULL, name TEXT NOT NULL, created INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS vault (
+    id INTEGER PRIMARY KEY CHECK (id = 1), salt TEXT NOT NULL, wrapped TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS games (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    game TEXT NOT NULL, server TEXT NOT NULL DEFAULT '', nickname TEXT NOT NULL DEFAULT '',
+    uid TEXT NOT NULL DEFAULT '', login TEXT NOT NULL DEFAULT '', secret TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL, game TEXT NOT NULL DEFAULT '',
+    repeat TEXT NOT NULL DEFAULT 'daily' CHECK (repeat IN ('daily', 'weekly')),
+    done_at INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL, created INTEGER NOT NULL);
 `);
 
 // 舊資料庫補上排序欄位，初始順序沿用原本的「依期限」
@@ -51,8 +66,15 @@ if (!db.prepare('PRAGMA table_info(items)').all().some((c) => c.name === 'positi
 }
 
 if (process.argv.includes('--reset-account')) {
-  db.exec('DELETE FROM account; DELETE FROM sessions;');
-  console.log('帳號已清除，內容都還在。重新啟動網站後可設定新的帳號密碼。');
+  // 遊戲密碼是用登入密碼加密的，忘記登入密碼就解不開
+  const { n } = db.prepare("SELECT COUNT(*) AS n FROM games WHERE secret != ''").get();
+  if (n && !process.argv.includes('--forget-passwords')) {
+    console.log(`有 ${n} 組遊戲帳號存了加密的密碼，重設後將永久無法還原，所以這次沒有做任何變更。`);
+    console.log('確定要放棄這些密碼，請執行： npm run reset-account -- --forget-passwords');
+    process.exit(1);
+  }
+  db.exec("BEGIN; DELETE FROM account; DELETE FROM sessions; DELETE FROM vault; UPDATE games SET secret = ''; COMMIT;");
+  console.log('登入帳號已清除，其他內容都還在。重新啟動網站後可設定新的帳號密碼。');
   process.exit(0);
 }
 
@@ -81,9 +103,56 @@ function startSession(res) {
   res.setHeader('Set-Cookie', `sid=${raw}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}`);
 }
 
-// 連錯 5 次就鎖 30 秒
+// 連錯 5 次就鎖 30 秒，登入、解鎖和修改密碼共用
 let failures = 0;
 let lockedUntil = 0;
+async function checkPassword(account, password, alsoOk = true) {
+  if (Date.now() < lockedUntil) throw new HttpError(429, `錯誤次數過多，請 ${Math.ceil((lockedUntil - Date.now()) / 1000)} 秒後再試`);
+  const given = Buffer.from(await hashPassword(String(password ?? ''), account.salt), 'hex');
+  const ok = crypto.timingSafeEqual(given, Buffer.from(account.hash, 'hex')) && alsoOk;
+  if (ok) failures = 0;
+  else if (++failures >= 5) { failures = 0; lockedUntil = Date.now() + 30_000; }
+  return ok;
+}
+function requireNewPassword(password) {
+  if (typeof password !== 'string' || password.length < 8 || password.length > 200) throw new HttpError(400, '密碼至少要 8 個字元');
+}
+
+/* ---------- 遊戲密碼加密 ----------
+   資料用一把隨機金鑰加密，那把金鑰再用登入密碼鎖住。
+   解鎖後金鑰只留在記憶體，閒置 10 分鐘或重新啟動就會消失。 */
+const VAULT_MS = 10 * 60 * 1000;
+const unlocked = new Map(); // 登入階段 → { key, expires }
+function seal(key, data, label) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', key, iv).setAAD(Buffer.from(label));
+  const body = Buffer.concat([c.update(data), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), body]).toString('base64');
+}
+function unseal(key, text, label) {
+  const b = Buffer.from(text, 'base64');
+  const d = crypto.createDecipheriv('aes-256-gcm', key, b.subarray(0, 12)).setAAD(Buffer.from(label)).setAuthTag(b.subarray(12, 28));
+  return Buffer.concat([d.update(b.subarray(28)), d.final()]);
+}
+async function openVault(password) {
+  let vault = db.prepare('SELECT * FROM vault').get();
+  if (!vault) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const wrapped = seal(await scrypt(password, salt, 32), crypto.randomBytes(32), 'vault');
+    db.prepare('INSERT OR IGNORE INTO vault VALUES (1, ?, ?)').run(salt, wrapped);
+    vault = db.prepare('SELECT * FROM vault').get();
+  }
+  return unseal(await scrypt(password, vault.salt, 32), vault.wrapped, 'vault');
+}
+function vaultKey(req) {
+  const entry = unlocked.get(tokenOf(req));
+  if (!entry || entry.expires < Date.now()) throw new HttpError(423, '請先解鎖');
+  entry.expires = Date.now() + VAULT_MS;
+  return entry.key;
+}
+setInterval(() => {
+  for (const [token, entry] of unlocked) if (entry.expires < Date.now()) unlocked.delete(token);
+}, 60_000).unref();
 
 /* ---------- 工具 ---------- */
 async function readBody(req, limit) {
@@ -124,14 +193,18 @@ const removeFile = (id) => fs.rmSync(path.join(UPLOADS, id), { force: true });
 
 /* ---------- 項目 ---------- */
 const LIMITS = { title: 200, body: 20000, contact: 100, answer: 20000 };
-function cleanFields(input) {
+function cleanText(input, limits) {
   const out = {};
-  for (const [key, max] of Object.entries(LIMITS)) {
+  for (const [key, max] of Object.entries(limits)) {
     if (input[key] === undefined) continue;
     if (typeof input[key] !== 'string') throw new HttpError(400, '資料格式不正確');
     out[key] = input[key].trim();
     if (out[key].length > max) throw new HttpError(400, `文字太長，上限 ${max} 字`);
   }
+  return out;
+}
+function cleanFields(input) {
+  const out = cleanText(input, LIMITS);
   if (out.title === '') throw new HttpError(400, '請填寫標題');
   if (input.due !== undefined) {
     if (typeof input.due !== 'string' || !/^(\d{4}-\d{2}-\d{2})?$/.test(input.due)) throw new HttpError(400, '日期格式不正確');
@@ -147,6 +220,126 @@ function getItem(id) {
   return { ...item, done: !!item.done, images: imagesOf(id) };
 }
 
+/* ---------- 遊戲帳號與每日任務 ---------- */
+const topPosition = (table) => db.prepare(`SELECT COALESCE(MIN(position), 1) - 1 AS top FROM ${table}`).get().top;
+function transaction(work) {
+  db.exec('BEGIN');
+  try {
+    const result = work();
+    db.exec('COMMIT');
+    return result;
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+}
+function findRow(table, id) {
+  const row = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(id);
+  if (!row) throw new HttpError(404, '找不到這筆資料');
+  return row;
+}
+// 清單只說「有沒有存密碼」，密碼本身要解鎖後另外取
+const publicGame = (row) => ({ ...row, secret: row.secret !== '' });
+
+const RECORDS = {
+  games: {
+    show: publicGame,
+    save(req, input, id) {
+      const f = cleanText(input, { game: 100, server: 100, nickname: 100, uid: 100, login: 200 });
+      const old = id ? findRow('games', id) : { game: '', server: '', nickname: '', uid: '', login: '', secret: '' };
+      const n = { ...old, ...f };
+      if (!n.game) throw new HttpError(400, '請填寫遊戲名稱');
+      let secret = null;
+      if (input.secret !== undefined) {
+        const s = input.secret;
+        if (typeof s?.password !== 'string' || typeof s?.note !== 'string' || s.password.length > 500 || s.note.length > 5000) throw new HttpError(400, '密碼或加密備註的格式不正確');
+        secret = s.password || s.note ? JSON.stringify({ password: s.password, note: s.note }) : '';
+      }
+      const key = secret ? vaultKey(req) : null;
+      return transaction(() => {
+        const now = Date.now();
+        if (id) {
+          db.prepare('UPDATE games SET game = ?, server = ?, nickname = ?, uid = ?, login = ?, updated = ? WHERE id = ?')
+            .run(n.game, n.server, n.nickname, n.uid, n.login, now, id);
+        } else {
+          id = Number(db.prepare('INSERT INTO games (game, server, nickname, uid, login, position, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+            .run(n.game, n.server, n.nickname, n.uid, n.login, topPosition('games'), now, now).lastInsertRowid);
+        }
+        if (secret !== null) db.prepare('UPDATE games SET secret = ? WHERE id = ?').run(secret && seal(key, secret, `game:${id}`), id);
+        return publicGame(findRow('games', id));
+      });
+    },
+  },
+  tasks: {
+    show: (row) => row,
+    save(req, input, id) {
+      const f = cleanText(input, { title: 200, game: 100, repeat: 10 });
+      const n = { ...(id ? findRow('tasks', id) : { title: '', game: '', repeat: 'daily', done_at: 0 }), ...f };
+      if (!n.title) throw new HttpError(400, '請填寫任務名稱');
+      if (!['daily', 'weekly'].includes(n.repeat)) throw new HttpError(400, '重複週期不正確');
+      if (input.done !== undefined) n.done_at = input.done ? Date.now() : 0;
+      if (id) db.prepare('UPDATE tasks SET title = ?, game = ?, repeat = ?, done_at = ? WHERE id = ?').run(n.title, n.game, n.repeat, n.done_at, id);
+      else {
+        id = Number(db.prepare('INSERT INTO tasks (title, game, repeat, position, created) VALUES (?, ?, ?, ?, ?)')
+          .run(n.title, n.game, n.repeat, topPosition('tasks'), Date.now()).lastInsertRowid);
+      }
+      return findRow('tasks', id);
+    },
+  },
+};
+
+/* ---------- 備份：不壓縮的 ZIP，解開後就是 data 資料夾 ---------- */
+async function* zip(files) {
+  const central = [];
+  let offset = 0;
+  const now = new Date();
+  const time = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const date = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  for (const [name, file] of files) {
+    const data = await fs.promises.readFile(file);
+    const nameBytes = Buffer.from(name);
+    const common = Buffer.alloc(26); // 本機與中央目錄共用的欄位
+    common.writeUInt16LE(20, 0);
+    common.writeUInt16LE(time, 6);
+    common.writeUInt16LE(date, 8);
+    common.writeUInt32LE(zlib.crc32(data), 10);
+    common.writeUInt32LE(data.length, 14);
+    common.writeUInt32LE(data.length, 18);
+    common.writeUInt16LE(nameBytes.length, 22);
+    const tail = Buffer.alloc(14);
+    tail.writeUInt32LE(offset, 10);
+    central.push(Buffer.concat([Buffer.from([0x50, 0x4b, 1, 2, 20, 0]), common, tail, nameBytes]));
+    const head = Buffer.concat([Buffer.from([0x50, 0x4b, 3, 4]), common, nameBytes]);
+    yield head;
+    if (data.length) yield data;
+    offset += head.length + data.length;
+  }
+  const directory = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(central.length, 8);
+  end.writeUInt16LE(central.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  yield Buffer.concat([directory, end]);
+}
+async function sendBackup(res) {
+  const copy = path.join(DATA, `backup-${crypto.randomUUID()}.tmp`);
+  try {
+    db.prepare('VACUUM INTO ?').run(copy);
+    const images = db.prepare('SELECT id FROM images').all().map((i) => [`data/uploads/${i.id}`, path.join(UPLOADS, i.id)]).filter(([, f]) => fs.existsSync(f));
+    const files = [['data/site.db', copy], ...images];
+    const size = files.reduce((n, [, f]) => n + fs.statSync(f).size, 0);
+    if (size > 4e9 || files.length > 65000) throw new HttpError(413, '資料太大，請直接複製 data 資料夾備份');
+    const d = new Date();
+    const stamp = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, '0')).join('');
+    res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="base-backup-${stamp}.zip"`, 'Cache-Control': 'no-store' });
+    await pipeline(Readable.from(zip(files)), res);
+  } finally {
+    fs.rmSync(copy, { force: true });
+  }
+}
+
 async function api(req, res, url) {
   const route = `${req.method} ${url.pathname}`;
 
@@ -158,7 +351,7 @@ async function api(req, res, url) {
   if (route === 'POST /api/setup') {
     const { name, password } = await readJson(req);
     if (typeof name !== 'string' || !name.trim() || name.length > 50) throw new HttpError(400, '請填寫帳號名稱');
-    if (typeof password !== 'string' || password.length < 8 || password.length > 200) throw new HttpError(400, '密碼至少要 8 個字元');
+    requireNewPassword(password);
     const salt = crypto.randomBytes(16).toString('hex');
     const hash = await hashPassword(password, salt);
     const r = db.prepare('INSERT OR IGNORE INTO account VALUES (1, ?, ?, ?)').run(name.trim(), salt, hash);
@@ -167,17 +360,10 @@ async function api(req, res, url) {
     return send(res, 200, { name: name.trim() });
   }
   if (route === 'POST /api/login') {
-    if (Date.now() < lockedUntil) throw new HttpError(429, `錯誤次數過多，請 ${Math.ceil((lockedUntil - Date.now()) / 1000)} 秒後再試`);
     const { name, password } = await readJson(req);
     const account = getAccount();
     if (!account) throw new HttpError(409, '尚未設定帳號，請重新整理頁面');
-    const given = Buffer.from(await hashPassword(String(password ?? ''), account.salt), 'hex');
-    const ok = crypto.timingSafeEqual(given, Buffer.from(account.hash, 'hex')) && String(name ?? '').trim() === account.name;
-    if (!ok) {
-      if (++failures >= 5) { failures = 0; lockedUntil = Date.now() + 30_000; }
-      throw new HttpError(401, '帳號或密碼不正確');
-    }
-    failures = 0;
+    if (!await checkPassword(account, password, String(name ?? '').trim() === account.name)) throw new HttpError(401, '帳號或密碼不正確');
     startSession(res);
     return send(res, 200, { name: account.name });
   }
@@ -185,10 +371,62 @@ async function api(req, res, url) {
   if (!isLoggedIn(req)) throw new HttpError(401, '請先登入');
 
   if (route === 'POST /api/logout') {
+    unlocked.delete(tokenOf(req));
     db.prepare('DELETE FROM sessions WHERE token = ?').run(tokenOf(req));
     res.setHeader('Set-Cookie', 'sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
     return send(res, 200, {});
   }
+  if (route === 'POST /api/password') {
+    const { current, next } = await readJson(req);
+    requireNewPassword(next);
+    const account = getAccount();
+    if (!await checkPassword(account, current)) throw new HttpError(403, '目前的密碼不正確');
+    const salt = crypto.randomBytes(16).toString('hex');
+    const vaultSalt = crypto.randomBytes(16).toString('hex');
+    const [hash, wrapKey, dataKey] = await Promise.all([hashPassword(next, salt), scrypt(next, vaultSalt, 32), openVault(current)]);
+    const token = tokenOf(req);
+    transaction(() => {
+      // 等待期間若密碼已被改過，就不要覆蓋
+      const r = db.prepare('UPDATE account SET salt = ?, hash = ? WHERE id = 1 AND hash = ?').run(salt, hash, account.hash);
+      if (!r.changes) throw new HttpError(409, '密碼剛剛已經改過了，請重新登入');
+      db.prepare('UPDATE vault SET salt = ?, wrapped = ? WHERE id = 1').run(vaultSalt, seal(wrapKey, dataKey, 'vault'));
+      db.prepare('DELETE FROM sessions WHERE token != ?').run(token);
+    });
+    for (const t of unlocked.keys()) if (t !== token) unlocked.delete(t);
+    return send(res, 200, {});
+  }
+  if (route === 'POST /api/vault/unlock') {
+    const { password } = await readJson(req);
+    if (!await checkPassword(getAccount(), password)) throw new HttpError(403, '密碼不正確');
+    unlocked.set(tokenOf(req), { key: await openVault(password), expires: Date.now() + VAULT_MS });
+    return send(res, 200, {});
+  }
+  if (route === 'POST /api/vault/lock') {
+    unlocked.delete(tokenOf(req));
+    return send(res, 200, {});
+  }
+  if (route === 'GET /api/backup') return sendBackup(res);
+
+  const rec = /^\/api\/(games|tasks)(?:\/(\d+)(\/secret)?)?$/.exec(url.pathname);
+  if (rec) {
+    const [, table, idText, wantsSecret] = rec;
+    const id = Number(idText);
+    const { show, save } = RECORDS[table];
+    if (!idText && req.method === 'GET') return send(res, 200, db.prepare(`SELECT * FROM ${table} ORDER BY position, id`).all().map(show));
+    if (!idText && req.method === 'POST') return send(res, 201, save(req, await readJson(req)));
+    if (idText && !wantsSecret && req.method === 'PATCH') return send(res, 200, save(req, await readJson(req), id));
+    if (idText && !wantsSecret && req.method === 'DELETE') {
+      findRow(table, id);
+      db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
+      return send(res, 200, {});
+    }
+    if (table === 'games' && wantsSecret && req.method === 'GET') {
+      const row = findRow('games', id);
+      const key = vaultKey(req);
+      return send(res, 200, row.secret ? JSON.parse(unseal(key, row.secret, `game:${id}`).toString('utf8')) : { password: '', note: '' });
+    }
+  }
+
   if (route === 'GET /api/items') {
     const rows = db.prepare('SELECT id FROM items WHERE mode = ? ORDER BY created DESC').all(url.searchParams.get('mode') || '');
     return send(res, 200, rows.map((r) => getItem(r.id)));
@@ -206,17 +444,11 @@ async function api(req, res, url) {
   }
 
   if (route === 'PUT /api/order') {
-    const { ids } = await readJson(req);
+    const { ids, table = 'items' } = await readJson(req);
+    if (!['items', 'games', 'tasks'].includes(table)) throw new HttpError(400, '資料格式不正確');
     if (!Array.isArray(ids) || !ids.every(Number.isSafeInteger)) throw new HttpError(400, '資料格式不正確');
-    const update = db.prepare('UPDATE items SET position = ? WHERE id = ?');
-    db.exec('BEGIN');
-    try {
-      ids.forEach((id, i) => update.run(i, id));
-      db.exec('COMMIT');
-    } catch (e) {
-      db.exec('ROLLBACK');
-      throw e;
-    }
+    const update = db.prepare(`UPDATE ${table} SET position = ? WHERE id = ?`);
+    transaction(() => ids.forEach((id, i) => update.run(i, id)));
     return send(res, 200, {});
   }
 
