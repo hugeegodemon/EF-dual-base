@@ -11,6 +11,7 @@ const MODES = {
 const NAV = {
   work: [
     { key: 'open', name: '待確認', icon: 'work', title: '待確認事項', label: '件待確認' },
+    { key: 'people', name: '對象', icon: 'people', title: '依對象整理', label: '位對象' },
     { key: 'done', name: '已確認', icon: 'check', title: '已確認事項', label: '件已確認' },
     { key: 'all', name: '全部', icon: 'list', title: '全部事項', label: '件事項' },
   ],
@@ -19,8 +20,10 @@ const NAV = {
     { key: 'album', name: '相簿', icon: 'image', title: '相簿', label: '張圖片' },
     { key: 'games', name: '遊戲', icon: 'game', title: '遊戲帳號', label: '組帳號' },
     { key: 'tasks', name: '每日', icon: 'daily', title: '每日任務', label: '項未完成' },
+    { key: 'events', name: '活動', icon: 'event', title: '活動倒數', label: '項倒數中' },
   ],
 };
+const TRASH_PAGE = { key: 'trash', title: '回收桶', label: '筆資料' }; // 從「設定」進入
 const newFilter = (m) => ({ status: NAV[m][0].key, day: null, q: '' });
 
 /* ---------- 小工具 ---------- */
@@ -54,12 +57,12 @@ const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate(
 const md = (due) => due.slice(5).replace('-', '.');
 
 let toastTimer;
-function toast(message, bad = false) {
+function toast(message, bad = false, action = null) {
   const t = $('#toast');
-  t.textContent = message;
+  t.replaceChildren(message, ...(action ? [h('button', { onclick: () => { t.className = 'toast'; action.run(); } }, action.label)] : []));
   t.className = `toast show${bad ? ' bad' : ''}`;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.className = 'toast'; }, bad ? 6000 : 2600);
+  toastTimer = setTimeout(() => { t.className = 'toast'; }, bad || action ? 6000 : 2600);
 }
 
 async function call(method, url, body, headers = {}) {
@@ -136,7 +139,8 @@ setInterval(() => { if (!$('#login').hidden) tick(); }, 1000);
 /* ---------- 狀態 ---------- */
 let mode = localStorage.getItem('mode') === 'private' ? 'private' : 'work';
 let items = [];
-const lists = { games: [], tasks: [] };
+const lists = { games: [], tasks: [], events: [] };
+let trash = [];
 let revealed = null; // 編輯區目前顯示的解密內容
 let selected = null; // null 代表正在新增
 let filter = { status: 'open', day: null, q: '' };
@@ -188,6 +192,8 @@ function showLogin(setup, message = '') {
   items = [];
   lists.games = [];
   lists.tasks = [];
+  lists.events = [];
+  trash = [];
   revealed = null;
   document.querySelectorAll('.sheet').forEach((d) => d.close());
   selected = null;
@@ -231,19 +237,23 @@ form.addEventListener('submit', async (e) => {
 
 async function enter() {
   await load(mode);
+  // 自動備份失敗時一定要讓人知道
+  call('GET', '/api/auto-backup').then((a) => { if (a.enabled && a.error) toast(`自動備份失敗：${a.error}`, true); }).catch(() => {});
   choosing = false;
   $('#login').hidden = true;
   $('#app').hidden = false;
 }
-async function load(next) {
-  const [loaded, games, tasks] = await Promise.all([
+async function fetchData(next) {
+  const [loaded, games, tasks, events] = await Promise.all([
     call('GET', `/api/items?mode=${next}`),
-    ...(next === 'private' ? [call('GET', '/api/games'), call('GET', '/api/tasks')] : []),
+    ...(next === 'private' ? ['games', 'tasks', 'events'].map((t) => call('GET', `/api/${t}`)) : []),
   ]);
-  setMode(next);
   items = loaded;
-  lists.games = games ?? [];
-  lists.tasks = tasks ?? [];
+  Object.assign(lists, { games: games ?? [], tasks: tasks ?? [], events: events ?? [] });
+}
+async function load(next) {
+  await fetchData(next);
+  setMode(next);
   selected = null;
   filter = newFilter(next);
   $('#search').value = '';
@@ -258,7 +268,8 @@ const isOverdue = (i) => !i.done && i.due && i.due < today();
 function visibleItems() {
   const q = filter.q.trim().toLowerCase();
   return items
-    .filter((i) => filter.status === 'all' || filter.status === 'album' || (filter.status === 'done') === i.done)
+    .filter((i) => filter.status !== 'people' || !i.done)
+    .filter((i) => ['all', 'people'].includes(filter.status) || filter.status === 'album' || (filter.status === 'done') === i.done)
     .filter((i) => !filter.day || (filter.day === 'overdue' ? isOverdue(i) : i.due === filter.day))
     .filter((i) => !q || [i.title, i.body, i.contact, i.answer].some((t) => t.toLowerCase().includes(q)))
     .sort((a, b) => a.done - b.done
@@ -268,24 +279,31 @@ function visibleItems() {
 function renderBoard() {
   const work = mode === 'work';
   const open = items.filter((i) => !i.done);
-  const page = NAV[mode].find((n) => n.key === filter.status);
+  const page = NAV[mode].find((n) => n.key === filter.status) ?? TRASH_PAGE;
   const album = filter.status === 'album';
   const total = { open: open.length, done: items.length - open.length, all: items.length, album: items.reduce((n, i) => n + i.images.length, 0),
-    games: lists.games.length, tasks: lists.tasks.filter((t) => !taskDone(t)).length };
+    games: lists.games.length, tasks: lists.tasks.filter((t) => !taskDone(t)).length,
+    events: lists.events.filter((e) => eventState(e).key !== 'ended').length, trash: trash.length,
+    people: new Set(open.map((i) => i.contact).filter(Boolean)).size };
   $('#board-title').textContent = page.title;
   $('#tally').textContent = pad(total[page.key]);
   $('#tally-label').textContent = page.label;
   $('#env').textContent = MODES[mode].name;
   renderNav();
 
-  $('#days').hidden = !work || filter.status !== 'open';
-  $('#sort').hidden = !work || filter.status === 'done';
+  $('#days').hidden = !['open', 'events'].includes(filter.status);
+  $('#sort').hidden = !['open', 'all'].includes(filter.status) || !work;
   $('#sort').value = sort;
-  if (!$('#days').hidden) renderDays(open);
+  if (filter.status === 'open') renderDays(open);
+  // 活動用結束日標在日期軸上；done 讓它們不會被算成逾期事項
+  if (filter.status === 'events') renderDays(lists.events.filter((e) => eventState(e).key !== 'ended').map((e) => ({ due: e.ends.slice(0, 10), done: true })));
+  $('#contact-names').replaceChildren(...[...new Set(items.map((i) => i.contact).filter(Boolean))].map((n) => h('option', { value: n })));
 
   $('#list').classList.toggle('album', album);
   if (kind() !== 'items') { renderRecords(); return; }
+  if (filter.status === 'trash') { renderTrash(); return; }
   const rows = visibleItems();
+  if (filter.status === 'people' && rows.length) { renderPeople(rows); return; }
   if (album && rows.some((i) => i.images.length)) { renderAlbum(rows); return; }
   if (album) rows.length = 0;
   $('#list').replaceChildren(...(rows.length ? rows.map(renderRow) : [h('li', { className: 'empty' }, emptyText())]));
@@ -361,7 +379,7 @@ function renderRow(item) {
   ].filter(Boolean).join('　');
   const preview = item.done && item.answer ? `結果：${item.answer}` : item.body;
 
-  const sortable = work ? sort === 'custom' && filter.status !== 'done' : true;
+  const sortable = work ? sort === 'custom' && ['open', 'all'].includes(filter.status) : true;
   return h('li', { className: `row${item.done ? ' done' : ''}${selected === item.id ? ' selected' : ''}`, 'data-id': item.id },
     sortable && (item.done ? h('span', { className: 'grip' }) : h('button', {
       className: 'grip', title: '拖曳排序', 'aria-label': `移動「${item.title}」，可用上下方向鍵`,
@@ -537,7 +555,7 @@ function renderPanel() {
   },
     field('title', work ? '事項' : '標題', h('input', { maxLength: 200, required: true, placeholder: M.titleHint, autocomplete: 'off' })),
     work && h('div', { className: 'pair' },
-      field('contact', '向誰確認', h('input', { maxLength: 100, autocomplete: 'off' })),
+      field('contact', '向誰確認', h('input', { maxLength: 100, autocomplete: 'off', list: 'contact-names' })),
       field('due', '期限', h('input', { type: 'date' }))),
     field('body', work ? '說明' : '內容', h('textarea', { rows: work ? 4 : 9, maxLength: 20000 })),
     work && item && field('answer', '確認結果', h('textarea', { rows: 3, maxLength: 20000 })),
@@ -667,9 +685,116 @@ async function remove(item) {
     closePanel();
     renderBoard();
     renderPanel();
-    toast('已刪除');
+    deletedToast('items', item.id);
   } catch (e) { toast(e.message, true); }
 }
+
+/* ---------- 回收桶 ---------- */
+const deletedToast = (table, id) => toast('已移到回收桶', false, { label: '復原', run: () => restore(table, id) });
+async function restore(table, id) {
+  try {
+    await call('POST', `/api/trash/${table}/${id}/restore`);
+    await refreshTrash(true);
+    toast('已復原');
+  } catch (e) { toast(e.message, true); }
+}
+async function refreshTrash(alsoData = false) {
+  const from = mode;
+  if (alsoData) await fetchData(from);
+  if (filter.status === 'trash') trash = await call('GET', `/api/trash?mode=${from}`);
+  if (!$('#app').hidden) renderBoard();
+}
+const TABLE_NAMES = { games: '遊戲帳號', tasks: '任務', events: '活動' };
+function renderTrash() {
+  const q = filter.q.trim().toLowerCase();
+  const act = (path) => async () => {
+    try { await call('DELETE', path); await refreshTrash(); toast('已永久刪除'); } catch (e) { toast(e.message, true); }
+  };
+  const rows = trash.filter((r) => !q || r.title.toLowerCase().includes(q)).map((r) => {
+    const days = Math.max(1, Math.ceil((r.expires - Date.now()) / 864e5));
+    const type = TABLE_NAMES[r.table] ?? (mode === 'work' ? '待確認事項' : '筆記');
+    return h('li', { className: 'row bin' },
+      h('div', { className: 'text' }, h('b', {}, r.title),
+        h('span', { className: 'preview' }, [type, r.images > 0 && `${r.images} 張圖片`, `${days} 天後永久刪除`].filter(Boolean).join('　'))),
+      h('div', { className: 'bin-acts' },
+        h('button', { className: 'chip', onclick: () => restore(r.table, r.id) }, '復原'),
+        armed(h('button', { className: 'chip' }, '永久刪除'), '確定刪除', act(`/api/trash/${r.table}/${r.id}`))));
+  });
+  if (!rows.length) rows.push(h('li', { className: 'empty' }, q ? '沒有符合條件的資料。' : '回收桶是空的。'));
+  else if (!q) {
+    rows.push(h('li', { className: 'bin-all' }, armed(h('button', { className: 'danger' }, '清空回收桶'), '再按一次，全部永久刪除', async () => {
+      try { await call('POST', '/api/trash/empty', { mode }); await refreshTrash(); toast('回收桶已清空'); } catch (e) { toast(e.message, true); }
+    })));
+  }
+  $('#list').replaceChildren(...rows);
+}
+
+/* ---------- 依對象整理 ---------- */
+function renderPeople(rows) {
+  const groups = new Map();
+  for (const i of rows) groups.set(i.contact, [...(groups.get(i.contact) ?? []), i]);
+  const names = [...groups.keys()].sort((a, b) => !a - !b || groups.get(b).length - groups.get(a).length || a.localeCompare(b, 'zh-Hant'));
+  $('#list').replaceChildren(...names.flatMap((name) => [
+    h('li', { className: 'group' },
+      h('h2', {}, name || '還沒指定對象'), h('span', {}, `${groups.get(name).length} 件`),
+      h('button', { className: 'chip', onclick: () => openMessage(name, groups.get(name)) }, '複製成訊息')),
+    ...groups.get(name).map(renderRow),
+  ]));
+}
+const messageForm = $('#message form');
+let messageItems = [];
+let messageName = '';
+function writeMessage() {
+  const lines = messageItems.map((i, n) => {
+    const due = i.due ? `（${Number(i.due.slice(5, 7))}/${Number(i.due.slice(8))} 前）` : '';
+    const body = messageForm.details.checked && i.body ? `\n   ${i.body.replaceAll('\n', '\n   ')}` : '';
+    return `${n + 1}. ${i.title}${due}${body}`;
+  });
+  messageForm.text.value = `${messageName}您好，想跟您確認以下事項：\n\n${lines.join('\n')}\n\n再麻煩您回覆，謝謝！`;
+}
+function openMessage(name, rows) {
+  messageName = name;
+  messageItems = rows;
+  messageForm.details.checked = false; // 說明可能是寫給自己看的，預設不附上
+  writeMessage();
+  const pics = rows.reduce((n, i) => n + i.images.length, 0);
+  $('#message-pics').textContent = pics ? `這些事項有 ${pics} 張圖片，不會一起複製，需要另外傳送。` : '';
+  $('#message').showModal();
+}
+messageForm.details.addEventListener('change', writeMessage);
+messageForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (await copy(messageForm.text.value, '訊息')) $('#message').close();
+});
+
+/* ---------- 活動倒數 ---------- */
+function eventState(e) {
+  const now = Date.now();
+  const start = e.starts ? +new Date(e.starts) : 0;
+  const end = +new Date(e.ends);
+  if (end <= now) return { key: 'ended', text: '已結束' };
+  if (start > now) return { key: 'soon', text: '未開始' };
+  const minutes = Math.ceil((end - now) / 60_000);
+  if (minutes < 60) return { key: 'last', text: `${minutes} 分` };
+  if (minutes < 24 * 60) return { key: 'last', text: `${Math.floor(minutes / 60)} 小時` };
+  const days = Math.floor(minutes / 1440);
+  return { key: days < 3 ? 'near' : 'open', text: `${days} 天` };
+}
+const clock = (t) => `${Number(t.slice(5, 7))}/${Number(t.slice(8, 10))} ${t.slice(11)}`;
+function renderEvent(e) {
+  const state = eventState(e);
+  const plate = { last: ' late', near: ' now', soon: ' none' }[state.key] ?? '';
+  const when = state.key === 'soon' ? `${clock(e.starts)} 開始，${clock(e.ends)} 結束` : `${clock(e.ends)} 結束`;
+  return h('li', { className: `row${state.key === 'ended' ? ' done' : ''}${selected === e.id ? ' selected' : ''}` },
+    h('button', { className: 'open', onclick: () => select(e.id) },
+      h('span', { className: `plate${plate}` }, state.text),
+      h('span', { className: 'text' }, h('b', {}, e.title),
+        h('span', { className: 'preview' }, [e.game, e.type, drafts.has(`events-${e.id}`) && '尚未儲存'].filter(Boolean).join('　')),
+        h('span', { className: 'meta' }, when))));
+}
+setInterval(() => {
+  if (!$('#app').hidden && kind() === 'events' && !$('#list').contains(document.activeElement)) renderBoard();
+}, 60_000);
 
 /* ---------- 遊戲帳號與每日任務 ---------- */
 // 每日 04:00、每週一 04:00 重置
@@ -694,6 +819,8 @@ const PAGES = {
     empty: '還沒有遊戲帳號，從「新增遊戲帳號」加入第一組。', search: ['game', 'server', 'nickname', 'uid', 'login'] },
   tasks: { heading: '新增任務', edit: '任務內容', add: '新增任務', name: (r) => r.title,
     empty: '還沒有任務，把每天要做的事加進來，時間到會自動重置。', search: ['title', 'game'] },
+  events: { heading: '新增活動', edit: '活動內容', add: '新增活動', name: (r) => r.title,
+    empty: '還沒有活動，加入結束時間後就會開始倒數。', search: ['title', 'game', 'type'] },
 };
 
 function gripFor(row, name) {
@@ -707,16 +834,23 @@ function renderRecords() {
   const done = (r) => table === 'tasks' && taskDone(r);
   const rows = lists[table]
     .filter((r) => !q || page.search.some((k) => r[k].toLowerCase().includes(q)))
-    .sort((a, b) => done(a) - done(b) || a.position - b.position);
-  $('#list').replaceChildren(...(rows.length ? rows.map(table === 'games' ? renderGame : renderTask)
-    : [h('li', { className: 'empty' }, q ? '沒有符合條件的資料。' : page.empty)]));
+    .filter((r) => table !== 'events' || !filter.day || (r.ends.startsWith(filter.day) && eventState(r).key !== 'ended'))
+    .sort(table === 'events'
+      ? (a, b) => (eventState(a).key === 'ended') - (eventState(b).key === 'ended') || a.ends.localeCompare(b.ends)
+      : (a, b) => done(a) - done(b) || a.position - b.position);
+  $('#list').replaceChildren(...(rows.length ? rows.map({ games: renderGame, tasks: renderTask, events: renderEvent }[table])
+    : [h('li', { className: 'empty' }, q || filter.day ? '沒有符合條件的資料。' : page.empty)]));
 }
 
 async function copy(text, what) {
   try {
     await navigator.clipboard.writeText(text);
     toast(`已複製${what}`);
-  } catch { toast('瀏覽器不允許複製，請打開內容手動複製', true); }
+    return true;
+  } catch {
+    toast('瀏覽器不允許複製，請選取文字手動複製', true);
+    return false;
+  }
 }
 function renderGame(g) {
   const chip = (label, value, onclick) => h('button', { className: 'chip', title: `複製${label}`, 'aria-label': `複製${label}`, onclick }, h('i', {}, label), value);
@@ -794,7 +928,7 @@ function renderRecordPanel() {
   const page = PAGES[table];
   const rec = lists[table].find((r) => r.id === selected);
   const key = draftKey();
-  const names = [...new Set([...lists.games, ...lists.tasks].map((r) => r.game).filter(Boolean))];
+  const names = [...new Set([...lists.games, ...lists.tasks, ...lists.events].map((r) => r.game).filter(Boolean))];
   $('#game-names').replaceChildren(...names.map((n) => h('option', { value: n })));
   const draft = () => {
     if (!drafts.has(key)) drafts.set(key, {});
@@ -813,6 +947,13 @@ function renderRecordPanel() {
     field('uid', 'UID', text(100)),
     field('login', '登入帳號', text(200, { placeholder: 'Email、手機，或用哪個平台登入', spellcheck: false })),
     secretBox(rec, draft, key),
+  ] : table === 'events' ? [
+    field('title', '活動', text(200, { required: true, placeholder: '例如：限定卡池' })),
+    h('div', { className: 'pair' },
+      field('game', '遊戲（可不填）', text(100, { list: 'game-names' })),
+      field('type', '類型', h('select', {}, ...['活動', '卡池', '其他'].map((t) => h('option', { value: t }, t))), '活動')),
+    field('starts', '開始時間（可不填）', h('input', { type: 'datetime-local', max: '9999-12-31T23:59' })),
+    field('ends', '結束時間', h('input', { type: 'datetime-local', max: '9999-12-31T23:59', required: true })),
   ] : [
     field('title', '任務', text(200, { required: true, placeholder: '例如：清體力' })),
     h('div', { className: 'pair' },
@@ -834,7 +975,7 @@ function renderRecordPanel() {
           closePanel();
           renderBoard();
           renderPanel();
-          toast('已刪除');
+          deletedToast(table, rec.id);
         } catch (e) { toast(e.message, true); }
       })));
   $('#panel').replaceChildren(
@@ -919,10 +1060,47 @@ async function saveRecord(formEl, table, rec, key) {
 }
 
 /* ---------- 設定 ---------- */
+$('#open-trash').addEventListener('click', async () => {
+  if (busy) return;
+  try {
+    const loaded = await call('GET', `/api/trash?mode=${mode}`);
+    trash = loaded;
+    filter = { status: 'trash', day: null, q: '' };
+    $('#search').value = '';
+    selected = null;
+    $('#settings').close();
+    closePanel();
+    renderPanel();
+    renderBoard();
+  } catch (e) { toast(e.message, true); }
+});
+const autoForm = $('#auto-form');
+function showAuto(a) {
+  autoForm.enabled.checked = a.enabled;
+  autoForm.folder.value = a.folder;
+  autoForm.keep.value = a.keep;
+  $('#auto-status').textContent = [
+    '儲存後會立刻備份一次，之後網站開著時每天備份一次。遊戲密碼以外的內容沒有加密。',
+    a.last ? `上次成功：${new Date(a.last).toLocaleString('zh-TW', { dateStyle: 'medium', timeStyle: 'short' })}` : '還沒有備份過。',
+  ].join('');
+  $('.error', autoForm).textContent = a.error ? `上次備份失敗：${a.error}` : '';
+}
+autoForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const button = $('button', autoForm);
+  button.disabled = true;
+  $('.error', autoForm).textContent = '';
+  try {
+    const saved = await call('PUT', '/api/auto-backup', { enabled: autoForm.enabled.checked, folder: autoForm.folder.value, keep: Number(autoForm.keep.value) });
+    showAuto(saved);
+    if (!saved.error) toast(saved.enabled ? '已備份，之後每天自動執行' : '自動備份已關閉');
+  } catch (err) { $('.error', autoForm).textContent = err.message; } finally { button.disabled = false; }
+});
 const passwordForm = $('#password-form');
 $('#open-settings').addEventListener('click', () => {
   passwordForm.reset();
   $('.error', passwordForm).textContent = '';
+  call('GET', '/api/auto-backup').then(showAuto).catch((e) => { $('.error', autoForm).textContent = e.message; });
   $('#settings').showModal();
 });
 document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => b.closest('dialog').close()));

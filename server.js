@@ -1,6 +1,7 @@
 // 零依賴的個人網站伺服器：帳號、項目、圖片。資料都存在 data/ 裡。
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
@@ -51,6 +52,11 @@ db.exec(`
     title TEXT NOT NULL, game TEXT NOT NULL DEFAULT '',
     repeat TEXT NOT NULL DEFAULT 'daily' CHECK (repeat IN ('daily', 'weekly')),
     done_at INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL, created INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL, game TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT '活動',
+    starts TEXT NOT NULL DEFAULT '', ends TEXT NOT NULL, created INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `);
 
 // 舊資料庫補上排序欄位，初始順序沿用原本的「依期限」
@@ -63,6 +69,13 @@ if (!db.prepare('PRAGMA table_info(items)').all().some((c) => c.name === 'positi
     ) AS o WHERE o.id = items.id;
     COMMIT;
   `);
+}
+
+// deleted 是丟進回收桶的時間，0 代表沒有刪除
+for (const table of ['items', 'games', 'tasks', 'events']) {
+  if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === 'deleted')) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0`);
+  }
 }
 
 if (process.argv.includes('--reset-account')) {
@@ -215,7 +228,7 @@ function cleanFields(input) {
 }
 const imagesOf = (id) => db.prepare('SELECT id, name FROM images WHERE item_id = ? ORDER BY created, rowid').all(id);
 function getItem(id) {
-  const item = db.prepare('SELECT * FROM items WHERE id = ?').get(id);
+  const item = db.prepare('SELECT * FROM items WHERE id = ? AND deleted = 0').get(id);
   if (!item) throw new HttpError(404, '找不到這個項目');
   return { ...item, done: !!item.done, images: imagesOf(id) };
 }
@@ -234,7 +247,7 @@ function transaction(work) {
   }
 }
 function findRow(table, id) {
-  const row = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(id);
+  const row = db.prepare(`SELECT * FROM ${table} WHERE id = ? AND deleted = 0`).get(id);
   if (!row) throw new HttpError(404, '找不到這筆資料');
   return row;
 }
@@ -288,6 +301,49 @@ const RECORDS = {
   },
 };
 
+RECORDS.events = {
+  show: (row) => row,
+  save(req, input, id) {
+    const f = cleanText(input, { title: 200, game: 100, type: 10, starts: 16, ends: 16 });
+    const n = { ...(id ? findRow('events', id) : { title: '', game: '', type: '活動', starts: '', ends: '' }), ...f };
+    if (!n.title) throw new HttpError(400, '請填寫活動名稱');
+    if (!['活動', '卡池', '其他'].includes(n.type)) throw new HttpError(400, '類型不正確');
+    const time = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+    if (!time.test(n.ends)) throw new HttpError(400, '請填寫結束時間');
+    if (n.starts && !time.test(n.starts)) throw new HttpError(400, '開始時間不正確');
+    if (n.starts && n.starts >= n.ends) throw new HttpError(400, '結束時間要晚於開始時間');
+    if (id) db.prepare('UPDATE events SET title = ?, game = ?, type = ?, starts = ?, ends = ? WHERE id = ?').run(n.title, n.game, n.type, n.starts, n.ends, id);
+    else {
+      id = Number(db.prepare('INSERT INTO events (title, game, type, starts, ends, created) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(n.title, n.game, n.type, n.starts, n.ends, Date.now()).lastInsertRowid);
+    }
+    return findRow('events', id);
+  },
+};
+
+/* ---------- 回收桶：保留 30 天 ---------- */
+const TRASH_MS = 30 * 24 * 60 * 60 * 1000;
+const TRASHABLE = { items: 'title', games: 'game', tasks: 'title', events: 'title' };
+const toTrash = (table, id) => db.prepare(`UPDATE ${table} SET deleted = ? WHERE id = ?`).run(Date.now(), id);
+function listTrash(mode) {
+  const tables = mode === 'private' ? Object.keys(TRASHABLE) : ['items'];
+  return tables.flatMap((table) => db.prepare(
+    `SELECT id, ${TRASHABLE[table]} AS title, deleted FROM ${table} WHERE deleted > 0 ${table === 'items' ? 'AND mode = ?' : ''}`,
+  ).all(...(table === 'items' ? [mode] : [])).map((r) => ({
+    ...r, table, expires: r.deleted + TRASH_MS, images: table === 'items' ? imagesOf(r.id).length : 0,
+  }))).sort((a, b) => b.deleted - a.deleted);
+}
+function destroy(table, id) {
+  const images = table === 'items' ? imagesOf(id) : [];
+  const r = db.prepare(`DELETE FROM ${table} WHERE id = ? AND deleted > 0`).run(id);
+  if (r.changes) images.forEach((i) => removeFile(i.id));
+}
+function purgeTrash() {
+  for (const table of Object.keys(TRASHABLE)) {
+    for (const { id } of db.prepare(`SELECT id FROM ${table} WHERE deleted > 0 AND deleted < ?`).all(Date.now() - TRASH_MS)) destroy(table, id);
+  }
+}
+
 /* ---------- 備份：不壓縮的 ZIP，解開後就是 data 資料夾 ---------- */
 async function* zip(files) {
   const central = [];
@@ -323,7 +379,8 @@ async function* zip(files) {
   end.writeUInt32LE(offset, 16);
   yield Buffer.concat([directory, end]);
 }
-async function sendBackup(res) {
+const dayStamp = (d = new Date()) => [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, '0')).join('');
+async function writeBackup(open) {
   const copy = path.join(DATA, `backup-${crypto.randomUUID()}.tmp`);
   try {
     db.prepare('VACUUM INTO ?').run(copy);
@@ -331,13 +388,60 @@ async function sendBackup(res) {
     const files = [['data/site.db', copy], ...images];
     const size = files.reduce((n, [, f]) => n + fs.statSync(f).size, 0);
     if (size > 4e9 || files.length > 65000) throw new HttpError(413, '資料太大，請直接複製 data 資料夾備份');
-    const d = new Date();
-    const stamp = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, '0')).join('');
-    res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="base-backup-${stamp}.zip"`, 'Cache-Control': 'no-store' });
-    await pipeline(Readable.from(zip(files)), res);
+    await pipeline(Readable.from(zip(files)), open());
   } finally {
     fs.rmSync(copy, { force: true });
   }
+}
+const sendBackup = (res) => writeBackup(() => res.writeHead(200, {
+  'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="base-backup-${dayStamp()}.zip"`, 'Cache-Control': 'no-store',
+}));
+
+/* ---------- 每天自動備份 ---------- */
+const AUTO_NAME = /^base-auto-\d{8}\.zip$/;
+const AUTO_DEFAULT = { enabled: false, folder: path.join(os.homedir(), 'Documents', '我的據點備份'), keep: 7, last: 0, error: '' };
+function getAuto() {
+  const row = db.prepare("SELECT value FROM settings WHERE key = 'auto-backup'").get();
+  return { ...AUTO_DEFAULT, ...(row ? JSON.parse(row.value) : {}) };
+}
+function setAuto(change) {
+  const next = { ...getAuto(), ...change };
+  db.prepare("INSERT INTO settings VALUES ('auto-backup', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(JSON.stringify(next));
+  return next;
+}
+let autoRunning = null;
+const runAuto = () => (autoRunning ??= autoBackup().finally(() => { autoRunning = null; }));
+async function autoBackup() {
+  const { folder, keep } = getAuto();
+  const target = path.join(folder, `base-auto-${dayStamp()}.zip`);
+  const partial = `${target}.part`;
+  try {
+    fs.mkdirSync(folder, { recursive: true });
+    await writeBackup(() => fs.createWriteStream(partial));
+    fs.renameSync(partial, target); // 寫完整了才取代當天的舊檔
+    // 只清理自己產生的檔案
+    fs.readdirSync(folder).filter((f) => AUTO_NAME.test(f)).sort().slice(0, -keep).forEach((f) => fs.rmSync(path.join(folder, f), { force: true }));
+    return setAuto({ last: Date.now(), error: '' });
+  } catch (e) {
+    try { fs.rmSync(partial, { force: true }); } catch { /* 資料夾可能已經不在 */ }
+    console.error('自動備份失敗', e);
+    return setAuto({ error: e instanceof HttpError ? e.message : `無法寫入資料夾（${e.code || '未知錯誤'}）` });
+  }
+}
+function saveAuto(input) {
+  const enabled = input.enabled === true;
+  const folder = typeof input.folder === 'string' ? input.folder.trim() : '';
+  const keep = Number(input.keep);
+  if (!Number.isInteger(keep) || keep < 1 || keep > 90) throw new HttpError(400, '保留份數要在 1 到 90 之間');
+  if (!path.isAbsolute(folder)) throw new HttpError(400, '請填寫完整的資料夾路徑，例如 D:\\備份');
+  const inside = path.relative(DATA, path.resolve(folder));
+  if (!inside || (!inside.startsWith('..') && !path.isAbsolute(inside))) throw new HttpError(400, '備份不能放在網站自己的 data 資料夾裡');
+  return setAuto({ enabled, folder: path.resolve(folder), keep, error: '' });
+}
+function housekeeping() {
+  purgeTrash();
+  const auto = getAuto();
+  if (auto.enabled && (!auto.last || dayStamp(new Date(auto.last)) !== dayStamp())) runAuto();
 }
 
 async function api(req, res, url) {
@@ -407,17 +511,45 @@ async function api(req, res, url) {
   }
   if (route === 'GET /api/backup') return sendBackup(res);
 
-  const rec = /^\/api\/(games|tasks)(?:\/(\d+)(\/secret)?)?$/.exec(url.pathname);
+  if (route === 'GET /api/auto-backup') return send(res, 200, getAuto());
+  if (route === 'PUT /api/auto-backup') {
+    const saved = saveAuto(await readJson(req));
+    if (autoRunning) await autoRunning;
+    return send(res, 200, saved.enabled ? await runAuto() : saved);
+  }
+
+  if (route === 'GET /api/trash') return send(res, 200, listTrash(url.searchParams.get('mode')));
+  if (route === 'POST /api/trash/empty') {
+    const { mode } = await readJson(req);
+    if (!['work', 'private'].includes(mode)) throw new HttpError(400, '模式不正確');
+    listTrash(mode).forEach((r) => destroy(r.table, r.id));
+    return send(res, 200, {});
+  }
+  const bin = /^\/api\/trash\/(items|games|tasks|events)\/(\d+)(\/restore)?$/.exec(url.pathname);
+  if (bin) {
+    const [, table, id, restore] = bin;
+    if (restore && req.method === 'POST') {
+      const r = db.prepare(`UPDATE ${table} SET deleted = 0 WHERE id = ? AND deleted > 0`).run(Number(id));
+      if (!r.changes) throw new HttpError(404, '這筆資料已經不在回收桶裡');
+      return send(res, 200, {});
+    }
+    if (!restore && req.method === 'DELETE') {
+      destroy(table, Number(id));
+      return send(res, 200, {});
+    }
+  }
+
+  const rec = /^\/api\/(games|tasks|events)(?:\/(\d+)(\/secret)?)?$/.exec(url.pathname);
   if (rec) {
     const [, table, idText, wantsSecret] = rec;
     const id = Number(idText);
     const { show, save } = RECORDS[table];
-    if (!idText && req.method === 'GET') return send(res, 200, db.prepare(`SELECT * FROM ${table} ORDER BY position, id`).all().map(show));
+    if (!idText && req.method === 'GET') return send(res, 200, db.prepare(`SELECT * FROM ${table} WHERE deleted = 0 ORDER BY id`).all().map(show));
     if (!idText && req.method === 'POST') return send(res, 201, save(req, await readJson(req)));
     if (idText && !wantsSecret && req.method === 'PATCH') return send(res, 200, save(req, await readJson(req), id));
     if (idText && !wantsSecret && req.method === 'DELETE') {
       findRow(table, id);
-      db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
+      toTrash(table, id);
       return send(res, 200, {});
     }
     if (table === 'games' && wantsSecret && req.method === 'GET') {
@@ -428,7 +560,7 @@ async function api(req, res, url) {
   }
 
   if (route === 'GET /api/items') {
-    const rows = db.prepare('SELECT id FROM items WHERE mode = ? ORDER BY created DESC').all(url.searchParams.get('mode') || '');
+    const rows = db.prepare('SELECT id FROM items WHERE mode = ? AND deleted = 0 ORDER BY created DESC').all(url.searchParams.get('mode') || '');
     return send(res, 200, rows.map((r) => getItem(r.id)));
   }
   if (route === 'POST /api/items') {
@@ -480,8 +612,7 @@ async function api(req, res, url) {
       return send(res, 200, getItem(id));
     }
     if (!m[2] && req.method === 'DELETE') {
-      db.prepare('DELETE FROM items WHERE id = ?').run(id);
-      item.images.forEach((i) => removeFile(i.id));
+      toTrash('items', id);
       return send(res, 200, {});
     }
   }
@@ -494,6 +625,7 @@ async function api(req, res, url) {
       return fs.createReadStream(path.join(UPLOADS, image.id)).on('error', () => res.destroy()).pipe(res);
     }
     if (req.method === 'DELETE') {
+      getItem(image.item_id); // 回收桶裡的項目不能改
       db.prepare('DELETE FROM images WHERE id = ?').run(image.id);
       removeFile(image.id);
       return send(res, 200, getItem(image.item_id));
@@ -509,6 +641,9 @@ const STATIC = {
   '/app.js': ['app.js', 'text/javascript'],
   '/icon.svg': ['icon.svg', 'image/svg+xml'],
 };
+
+housekeeping();
+setInterval(housekeeping, 60 * 60 * 1000).unref();
 
 http.createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');

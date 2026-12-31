@@ -185,6 +185,17 @@ span.grip { visibility: hidden; }
 .chip i { flex: none; color: var(--mid); }
 .chip:hover { background: var(--accent); }
 .chip:hover i { color: #000; }
+.group { display: flex; align-items: center; gap: 12px; padding: 22px 0 10px; border-bottom: 2px solid var(--ink); }
+.group:first-child { padding-top: 4px; }
+.group h2 { font-size: 19px; font-weight: 900; overflow-wrap: anywhere; }
+.group span { flex: 1; color: var(--mid); white-space: nowrap; }
+.group .chip { flex: none; font-weight: 500; }
+.bin { align-items: center; gap: 12px; padding: 14px 16px; }
+.bin .preview { white-space: normal; }
+.bin-acts { display: flex; gap: 6px; }
+.chip.armed { background: var(--late); }
+.bin-all { padding: 20px 0; text-align: center; }
+.bin-all .danger { padding: 0 20px; }
 .empty { padding: 56px 0; text-align: center; color: var(--mid); }
 
 /* ---------- 編輯區 ---------- */
@@ -233,6 +244,9 @@ span.grip { visibility: hidden; }
 .sheet section { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); }
 .sheet .secondary { display: flex; align-items: center; width: 100%; text-decoration: none; }
 .sheet a.secondary { margin-top: 12px; }
+.tick-line { display: flex; align-items: center; gap: 10px; font-weight: 500; cursor: pointer; }
+.tick-line input { width: 20px; height: 20px; margin: 0; accent-color: #111; }
+.hint:empty { display: none; }
 .plain { height: 40px; width: 100%; text-align: center; font-weight: 500; text-decoration: underline; text-underline-offset: 4px; }
 .shut-sheet { position: absolute; top: 20px; right: 16px; width: 44px; height: 44px; display: grid; place-items: center; }
 .shut-sheet svg { width: 18px; }
@@ -253,6 +267,8 @@ span.grip { visibility: hidden; }
 .viewer .count { position: fixed; left: 50%; bottom: 16px; translate: -50% 0; padding: 4px 14px; background: var(--black); color: #fff; font-variant-numeric: tabular-nums; }
 .toast { position: fixed; left: 50%; bottom: 32px; translate: -50% 20px; max-width: min(90vw, 520px); padding: 12px 20px; z-index: 20;
   background: var(--black); color: #fff; border-left: 6px solid var(--accent); font-weight: 500; opacity: 0; visibility: hidden; transition: .2s; }
+.toast button { margin-left: 16px; color: var(--accent); font-weight: 700; text-decoration: underline; text-underline-offset: 4px; }
+.toast :focus-visible { outline-color: #fff; }
 .toast.show { opacity: 1; visibility: visible; translate: -50% 0; }
 .toast.bad { border-color: var(--late); }
 
@@ -292,6 +308,9 @@ span.grip { visibility: hidden; }
   .grip { flex-basis: 32px; }
   .row:has(.grip) .check { flex-basis: 38px; }
   .list { padding: 0 0 28px; }
+  .group { padding-inline: 20px; }
+  .bin { flex-wrap: wrap; }
+  .bin .text { flex-basis: 100%; }
   .check { flex-basis: 50px; }
   .open { gap: 12px; }
   .plate { flex-basis: 60px; font-size: 12px; }
