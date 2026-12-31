@@ -54,7 +54,7 @@
     <b id="env" class="rail-env"></b>
     <div id="nav" class="nav"></div>
     <button id="rail-new" class="rail-new"><svg viewBox="0 0 24 24"><use href="#i-plus"/></svg><span>新增</span></button>
-    <button id="switch"><svg viewBox="0 0 24 24"><use href="#i-swap"/></svg><span>切換</span></button>
+    <button id="switch" class="rail-switch"><svg viewBox="0 0 24 24"><use href="#i-swap"/></svg><span>切換</span></button>
     <button id="open-settings"><svg viewBox="0 0 24 24"><use href="#i-tune"/></svg><span>設定</span></button>
     <button id="logout" class="rail-out"><svg viewBox="0 0 24 24"><use href="#i-out"/></svg><span>登出</span></button>
   </nav>
@@ -63,6 +63,7 @@
     <header class="banner">
       <svg class="contours" aria-hidden="true" preserveAspectRatio="xMidYMid slice"></svg>
       <h1 id="board-title"></h1>
+      <button id="open-find" class="find-button"><svg viewBox="0 0 24 24"><use href="#i-find"/></svg><span>搜尋全部</span><kbd>Ctrl K</kbd></button>
       <p class="tally"><b id="tally"></b><span id="tally-label"></span></p>
       <i class="tri" aria-hidden="true"></i>
     </header>
@@ -127,7 +128,7 @@
       <button class="secondary">修改密碼</button>
     </form>
   </section>
-  <section><button id="settings-logout" class="plain">登出</button></section>
+  <section class="exits"><button id="settings-switch" class="plain">切換環境</button><button id="settings-logout" class="plain">登出</button></section>
 </dialog>
 <dialog id="message" class="sheet">
   <button class="shut-sheet" data-close aria-label="關閉"><svg viewBox="0 0 24 24"><use href="#i-x"/></svg></button>
@@ -136,8 +137,13 @@
     <label class="tick-line"><input type="checkbox" name="details"> 附上說明內容</label>
     <label class="field"><span>內容可以先修改再複製</span><textarea name="text" rows="10"></textarea></label>
     <p class="hint" id="message-pics"></p>
+    <label class="tick-line"><input type="checkbox" name="record"> 複製後記為今天已詢問</label>
     <button class="primary"><span>複製訊息</span><svg viewBox="0 0 24 24"><use href="#i-check"/></svg></button>
   </form>
+</dialog>
+<dialog id="find" class="sheet find" aria-label="搜尋全部">
+  <input id="find-input" type="search" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="find-list" aria-label="搜尋目前環境的所有內容">
+  <ul id="find-list" role="listbox" aria-label="搜尋結果"></ul>
 </dialog>
 <datalist id="game-names"></datalist>
 <datalist id="contact-names"></datalist>
@@ -159,6 +165,8 @@
   <symbol id="i-people" viewBox="0 0 24 24"><path d="M5 4h6v7H5zm9 1h5v6h-5zM2 13h12v7H2zm14 0h6v7h-6z"/></symbol>
   <symbol id="i-event" viewBox="0 0 24 24"><path d="M5 2h14v4l-5 6 5 6v4H5v-4l5-6-5-6z"/></symbol>
   <symbol id="i-stock" viewBox="0 0 24 24"><path d="M2 3h3v15h17v3H2zm6 11l5-6 3 3 4-6 2.500 1.500L16.500 15l-3.300-3.200L10.300 16z"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 3h8v10H3zm10 0h8v6h-8zM3 15h8v6H3zm10-4h8v10h-8z"/></symbol>
+  <symbol id="i-find" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M10 2a8 8 0 0 1 6.300 12.900l5.700 5.600-2 2-5.600-5.700A8 8 0 1 1 10 2zm0 3a5 5 0 1 0 0 10 5 5 0 0 0 0-10z"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M5 3l7 7 7-7 2 2-7 7 7 7-2 2-7-7-7 7-2-2 7-7-7-7z"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="M3 12l3-3 4 4 8-8 3 3-11 11z"/></symbol>
   <symbol id="i-image" viewBox="0 0 24 24"><path d="M2 4h20v16H2zm3 3v8l4-4 4 4 2-2 4 3V7zm9 1h3v3h-3z"/></symbol>

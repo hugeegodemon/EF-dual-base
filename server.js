@@ -57,6 +57,9 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL, game TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT '活動',
     starts TEXT NOT NULL DEFAULT '', ends TEXT NOT NULL, created INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS followups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('ask', 'reply')), date TEXT NOT NULL, note TEXT NOT NULL DEFAULT '');
   CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `);
 
@@ -228,10 +231,11 @@ function cleanFields(input) {
   return out;
 }
 const imagesOf = (id) => db.prepare('SELECT id, name FROM images WHERE item_id = ? ORDER BY created, rowid').all(id);
+const followupsOf = (id) => db.prepare('SELECT id, kind, date, note FROM followups WHERE item_id = ? ORDER BY date, id').all(id);
 function getItem(id) {
   const item = db.prepare('SELECT * FROM items WHERE id = ? AND deleted = 0').get(id);
   if (!item) throw new HttpError(404, '找不到這個項目');
-  return { ...item, done: !!item.done, images: imagesOf(id) };
+  return { ...item, done: !!item.done, images: imagesOf(id), followups: followupsOf(id) };
 }
 
 /* ---------- 遊戲帳號與每日任務 ---------- */
@@ -447,6 +451,19 @@ function housekeeping() {
   if (auto.enabled && (!auto.last || dayStamp(new Date(auto.last)) !== dayStamp())) runAuto();
 }
 
+// 追問紀錄：一次可以替多件事項記錄（複製成訊息時使用）
+function addFollowups({ ids, kind, date, note = '' }) {
+  if (!Array.isArray(ids) || !ids.length || ids.length > 500 || !ids.every(Number.isSafeInteger)) throw new HttpError(400, '資料格式不正確');
+  if (!['ask', 'reply'].includes(kind)) throw new HttpError(400, '紀錄類型不正確');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date ?? '')) throw new HttpError(400, '請填寫日期');
+  if (typeof note !== 'string' || note.length > 2000) throw new HttpError(400, '內容太長，上限 2000 字');
+  return transaction(() => ids.map((id) => {
+    if (getItem(id).mode !== 'work') throw new HttpError(400, '只有待確認事項可以記錄追問');
+    db.prepare('INSERT INTO followups (item_id, kind, date, note) VALUES (?, ?, ?, ?)').run(id, kind, date, note.trim());
+    return getItem(id);
+  }));
+}
+
 async function api(req, res, url) {
   const route = `${req.method} ${url.pathname}`;
 
@@ -567,6 +584,15 @@ async function api(req, res, url) {
   if (route === 'GET /api/items') {
     const rows = db.prepare('SELECT id FROM items WHERE mode = ? AND deleted = 0 ORDER BY created DESC').all(url.searchParams.get('mode') || '');
     return send(res, 200, rows.map((r) => getItem(r.id)));
+  }
+  if (route === 'POST /api/followups') return send(res, 201, addFollowups(await readJson(req)));
+  const follow = /^\/api\/followups\/(\d+)$/.exec(url.pathname);
+  if (follow && req.method === 'DELETE') {
+    const row = db.prepare('SELECT * FROM followups WHERE id = ?').get(Number(follow[1]));
+    if (!row) throw new HttpError(404, '找不到這筆紀錄');
+    getItem(row.item_id); // 回收桶裡的項目不能改
+    db.prepare('DELETE FROM followups WHERE id = ?').run(row.id);
+    return send(res, 200, getItem(row.item_id));
   }
   if (route === 'POST /api/items') {
     const input = await readJson(req);

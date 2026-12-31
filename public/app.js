@@ -10,12 +10,14 @@ const MODES = {
 // 每個環境自己的導覽列
 const NAV = {
   work: [
+    { key: 'home', name: '總覽', icon: 'home', title: '工作總覽', label: '件今天要處理' },
     { key: 'open', name: '待確認', icon: 'work', title: '待確認事項', label: '件待確認' },
     { key: 'people', name: '對象', icon: 'people', title: '依對象整理', label: '位對象' },
     { key: 'done', name: '已確認', icon: 'check', title: '已確認事項', label: '件已確認' },
     { key: 'all', name: '全部', icon: 'list', title: '全部事項', label: '件事項' },
   ],
   private: [
+    { key: 'home', name: '總覽', icon: 'home', title: '私人總覽', label: '件今天要留意' },
     { key: 'all', name: '筆記', icon: 'note', title: '私人筆記', label: '則筆記' },
     { key: 'album', name: '相簿', icon: 'image', title: '相簿', label: '張圖片' },
     { key: 'games', name: '遊戲', icon: 'game', title: '遊戲帳號', label: '組帳號' },
@@ -245,6 +247,7 @@ async function enter() {
   choosing = false;
   $('#login').hidden = true;
   $('#app').hidden = false;
+  pollStocks();
 }
 async function fetchData(next) {
   const [loaded, games, tasks, events, stocks] = await Promise.all([
@@ -285,7 +288,7 @@ function renderBoard() {
   const open = items.filter((i) => !i.done);
   const page = NAV[mode].find((n) => n.key === filter.status) ?? TRASH_PAGE;
   const album = filter.status === 'album';
-  const total = { open: open.length, done: items.length - open.length, all: items.length, album: items.reduce((n, i) => n + i.images.length, 0),
+  const total = { home: homeCount(), open: open.length, done: items.length - open.length, all: items.length, album: items.reduce((n, i) => n + i.images.length, 0),
     games: lists.games.length, tasks: lists.tasks.filter((t) => !taskDone(t)).length,
     events: lists.events.filter((e) => eventState(e).key !== 'ended').length, trash: trash.length, stocks: lists.stocks.length,
     people: new Set(open.map((i) => i.contact).filter(Boolean)).size };
@@ -304,7 +307,9 @@ function renderBoard() {
   $('#contact-names').replaceChildren(...[...new Set(items.map((i) => i.contact).filter(Boolean))].map((n) => h('option', { value: n })));
 
   $('#list').classList.toggle('album', album);
-  if (kind() !== 'items') { renderRecords(); return; }
+  if (kind() !== 'items') { $('.tools').hidden = false; renderRecords(); return; }
+  $('.tools').hidden = filter.status === 'home';
+  if (filter.status === 'home') { renderHome(); return; }
   if (filter.status === 'trash') { renderTrash(); return; }
   const rows = visibleItems();
   if (filter.status === 'people' && rows.length) { renderPeople(rows); return; }
@@ -382,9 +387,10 @@ function renderRow(item) {
     dueState === ' now' && '今天到期',
     drafts.has(item.id) && '尚未儲存',
   ].filter(Boolean).join('　');
+  const wait = !item.done && followState(item);
   const preview = item.done && item.answer ? `結果：${item.answer}` : item.body;
 
-  const sortable = work ? sort === 'custom' && ['open', 'all'].includes(filter.status) : true;
+  const sortable = work ? sort === 'custom' && ['open', 'all'].includes(filter.status) : filter.status === 'all';
   return h('li', { className: `row${item.done ? ' done' : ''}${selected === item.id ? ' selected' : ''}`, 'data-id': item.id },
     sortable && (item.done ? h('span', { className: 'grip' }) : h('button', {
       className: 'grip', title: '拖曳排序', 'aria-label': `移動「${item.title}」，可用上下方向鍵`,
@@ -400,7 +406,7 @@ function renderRow(item) {
       h('span', { className: 'text' },
         h('b', {}, item.title),
         preview && h('span', { className: 'preview' }, preview),
-        meta && h('span', { className: 'meta' }, meta))),
+        (meta || wait) && h('span', { className: 'meta' }, wait && h('span', { className: `wait${wait.long ? ' long' : ''}` }, wait.text), meta))),
     item.images.length > 0 && h('button', {
       className: 'thumb', 'aria-label': `放大「${item.title}」的圖片，共 ${item.images.length} 張`,
       onclick: () => view(savedPics(item)),
@@ -579,6 +585,7 @@ function renderPanel() {
       h('h2', {}, item ? (work ? '事項內容' : '筆記內容') : M.newTitle),
       item && h('button', { className: 'to-new', onclick: () => select(null) }, M.newTitle),
       h('button', { className: 'close', 'aria-label': '關閉', onclick: closePanel }, icon('x'))),
+    ...(work && item ? [followBox(item)] : []),
     formEl);
   $('#panel').scrollTop = 0;
   renderPics();
@@ -666,7 +673,8 @@ async function save(extra = {}) {
     } else {
       drafts.delete(item.id);
       if (isNew) {
-        filter = newFilter(mode);
+        // 在總覽新增就留在總覽，其他頁面回到清單才看得到新項目
+        if (filter.status !== 'home') filter = { ...newFilter(mode), status: mode === 'work' ? 'open' : 'all' };
         $('#search').value = '';
         closePanel();
       }
@@ -766,12 +774,201 @@ function openMessage(name, rows) {
   writeMessage();
   const pics = rows.reduce((n, i) => n + i.images.length, 0);
   $('#message-pics').textContent = pics ? `這些事項有 ${pics} 張圖片，不會一起複製，需要另外傳送。` : '';
+  messageForm.record.checked = true;
   $('#message').showModal();
 }
 messageForm.details.addEventListener('change', writeMessage);
 messageForm.addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (await copy(messageForm.text.value, '訊息')) $('#message').close();
+  if (!await copy(messageForm.text.value, '訊息')) return;
+  $('#message').close();
+  if (messageForm.record.checked) await recordFollowup(messageItems.map((i) => i.id), 'ask', today(), '', '已複製訊息，並記為已詢問');
+});
+
+/* ---------- 追問紀錄 ---------- */
+const WAIT_DAYS = 3; // 距離上次詢問超過幾天沒回覆就標示
+const dayDiff = (a, b) => Math.round((new Date(`${a}T00:00`) - new Date(`${b}T00:00`)) / 864e5);
+function followState(item) {
+  const all = item.followups ?? [];
+  const last = all.at(-1);
+  if (!last) return null;
+  if (last.kind === 'reply') return { waiting: false, days: 0, long: false, text: `${md(last.date)} 已回覆` };
+  const asks = all.slice(all.findLastIndex((f) => f.kind === 'reply') + 1);
+  const days = Math.max(0, dayDiff(today(), asks[0].date));
+  return { waiting: true, days, long: dayDiff(today(), last.date) >= WAIT_DAYS,
+    text: `問過 ${asks.length} 次，${days ? `已等 ${days} 天` : '今天剛問'}` };
+}
+async function recordFollowup(ids, kindOf, date, note, message) {
+  try {
+    (await call('POST', '/api/followups', { ids, kind: kindOf, date, note })).forEach(replaceItem);
+    if ($('#app').hidden) return;
+    renderBoard();
+    if (ids.includes(selected) && kind() === 'items') renderPanel();
+    toast(message);
+  } catch (e) { toast(e.message, true); }
+}
+function followBox(item) {
+  const state = followState(item);
+  const date = h('input', { type: 'date', max: today(), value: today(), required: true });
+  const note = h('input', { maxLength: 2000, autocomplete: 'off', placeholder: '例如：用 LINE 問、對方說明天回' });
+  const add = (kindOf, message) => () => {
+    if (!busy && date.reportValidity()) recordFollowup([item.id], kindOf, date.value, note.value, message);
+  };
+  return h('section', { className: 'follow' },
+    h('h3', {}, '追問紀錄'),
+    h('p', { className: state?.long ? 'wait long' : '' }, state?.text ?? '還沒問過。'),
+    item.followups.length > 0 && h('ul', {}, [...item.followups].reverse().map((f) => h('li', {},
+      h('b', {}, `${md(f.date)} ${f.kind === 'ask' ? '詢問' : '回覆'}`), h('span', {}, f.note),
+      armed(h('button', { type: 'button' }, '刪除'), '確定刪除', async () => {
+        try {
+          replaceItem(await call('DELETE', `/api/followups/${f.id}`));
+          renderBoard();
+          if (selected === item.id) renderPanel();
+        } catch (e) { toast(e.message, true); }
+      })))),
+    h('details', { open: !item.followups.length }, h('summary', {}, '新增一筆'),
+      h('div', { className: 'follow-add' },
+        labelled('日期', date), labelled('內容（可不填）', note),
+        h('div', { className: 'pair' },
+          h('button', { type: 'button', className: 'secondary', onclick: add('ask', '已記為詢問') }, '我問了'),
+          h('button', { type: 'button', className: 'secondary', onclick: add('reply', '已記為回覆') }, '對方回覆了')))));
+}
+
+/* ---------- 總覽 ---------- */
+// 跳到某一頁並打開那筆資料
+function goTo(status, id = null) {
+  filter = { status, day: null, q: '' };
+  $('#search').value = '';
+  selected = id;
+  renderBoard();
+  renderPanel();
+  $('.board').scrollTop = 0;
+  if (id != null) openPanel();
+  pollStocks();
+}
+const endingSoon = () => lists.events.filter((e) => ['last', 'near'].includes(eventState(e).key)).sort((a, b) => a.ends.localeCompare(b.ends));
+const undoneTasks = () => lists.tasks.filter((t) => !taskDone(t)).sort((a, b) => a.position - b.position);
+function homeCount() {
+  return mode === 'work'
+    ? items.filter((i) => !i.done && i.due && i.due <= today()).length
+    : undoneTasks().length + endingSoon().length;
+}
+function renderHome() {
+  const out = [];
+  const section = (title, rows, render, more) => {
+    if (!rows.length) return;
+    out.push(h('li', { className: 'group' }, h('h2', {}, title), h('span', {}, more?.count ?? ''),
+      more && h('button', { className: 'chip', onclick: () => goTo(more.key) }, more.label)), ...rows.map(render));
+  };
+  if (mode === 'work') {
+    const open = items.filter((i) => !i.done);
+    const shown = new Set();
+    // 同一件事只出現一次，放在最急的那一區
+    const pick = (test, order, limit = Infinity) => {
+      const rows = open.filter((i) => !shown.has(i.id) && test(i)).sort(order).slice(0, limit);
+      rows.forEach((i) => shown.add(i.id));
+      return rows;
+    };
+    const byDue = (a, b) => a.due.localeCompare(b.due);
+    const soon = new Date();
+    soon.setDate(soon.getDate() + 3);
+    section('逾期', pick(isOverdue, byDue), renderRow);
+    section('今天到期', pick((i) => i.due === today(), byDue), renderRow);
+    section('三天內到期', pick((i) => i.due && i.due <= ymd(soon), byDue), renderRow);
+    section('該再追問', pick((i) => followState(i)?.long, (a, b) => followState(b).days - followState(a).days, 5), renderRow, { key: 'people', label: '依對象看' });
+    section('放最久還沒問', pick((i) => !i.followups.length, (a, b) => a.created - b.created, 5), renderRow, { key: 'open', label: '看全部' });
+    if (!out.length) out.push(h('li', { className: 'empty' }, open.length ? '今天沒有急著要處理的事。' : '還沒有待確認的事項，從「新增待確認」加入第一件。'));
+  } else {
+    section('每日任務', undoneTasks(), renderTask, { key: 'tasks', label: '看全部' });
+    section('快結束的活動', endingSoon(), renderEvent, { key: 'events', label: '看全部' });
+    if (lists.stocks.length) {
+      const moves = lists.stocks.filter((r) => change(r) != null).sort((a, b) => Math.abs(change(b) / b.prev) - Math.abs(change(a) / a.prev)).slice(0, 3);
+      const held = lists.stocks.some((r) => r.shares > 0);
+      section('股票單日漲跌較大', moves, stockRow, { key: 'stocks', label: '看全部' });
+      if (held) out.push(renderHoldings(lists.stocks));
+    }
+    section('最近的筆記', [...items].sort((a, b) => b.updated - a.updated).slice(0, 3), renderRow, { key: 'all', label: '看全部' });
+    if (!out.length) out.push(h('li', { className: 'empty' }, '還沒有內容。加入筆記、任務、活動或股票後，重點會整理在這裡。'));
+  }
+  $('#list').replaceChildren(...out);
+}
+
+/* ---------- 搜尋全部（只搜目前的環境） ---------- */
+const finder = $('#find');
+const findInput = $('#find-input');
+let findRows = [];
+let findAt = 0;
+function findEntries() {
+  const entry = (type, title, sub, run, text = '') => ({ type, title, sub, run, text: [type, title, sub, text].join(' ').toLowerCase() });
+  const create = (status, label) => entry('新增', label, '', () => { goTo(status); openPanel(); $('#panel input')?.focus(); });
+  const work = mode === 'work';
+  const commands = [
+    ...(work ? [create('open', '待確認事項')] : [create('all', '筆記'), create('games', '遊戲帳號'), create('tasks', '每日任務'), create('events', '活動'), create('stocks', '股票')]),
+    ...NAV[mode].map((n) => entry('前往', n.title, '', () => goTo(n.key))),
+    entry('前往', '回收桶', '', () => $('#open-trash').click()),
+    entry('前往', '設定', '備份、修改密碼', () => $('#open-settings').click()),
+    entry('前往', '切換環境', '', () => $('#switch').click()),
+  ];
+  const data = [
+    ...items.map((i) => entry(work ? (i.done ? '已確認' : '待確認') : '筆記', i.title,
+      [i.contact, i.due && md(i.due), i.done && i.answer, i.body].filter(Boolean).join('　'),
+      () => goTo(work ? (i.done ? 'done' : 'open') : 'all', i.id), [i.answer, ...i.followups.map((f) => f.note)].join(' '))),
+    ...lists.games.map((g) => entry('遊戲帳號', g.game, [g.server, g.nickname, g.uid, g.login].filter(Boolean).join('　'), () => goTo('games', g.id))),
+    ...lists.tasks.map((t) => entry('任務', t.title, t.game, () => goTo('tasks', t.id))),
+    ...lists.events.map((e) => entry('活動', e.title, [e.game, e.type, eventState(e).text].filter(Boolean).join('　'), () => goTo('events', e.id))),
+    ...lists.stocks.map((r) => entry('股票', r.name, r.symbol, () => goTo('stocks', r.id))),
+  ];
+  return { commands, data };
+}
+function renderFind() {
+  const terms = findInput.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const { commands, data } = findEntries();
+  const hit = (e) => terms.every((t) => e.text.includes(t));
+  // 標題符合的排前面
+  const score = (e) => (terms.every((t) => e.title.toLowerCase().includes(t)) ? 0 : 1);
+  findRows = terms.length ? [...data.filter(hit).sort((a, b) => score(a) - score(b)).slice(0, 40), ...commands.filter(hit)] : commands;
+  findAt = 0;
+  $('#find-list').replaceChildren(...(findRows.length ? findRows.map((e, i) => h('li', {
+    id: `find-${i}`, role: 'option', onclick: () => runFind(i), onpointermove: () => { if (findAt !== i) markFind(i); },
+  }, h('i', {}, e.type), h('b', {}, e.title), e.sub && h('span', {}, e.sub))) : [h('li', { className: 'none' }, '找不到符合的內容。')]));
+  markFind(0);
+}
+function markFind(i) {
+  findAt = i;
+  [...$('#find-list').children].forEach((li, n) => { if (li.role === 'option') li.setAttribute('aria-selected', String(n === i)); });
+  if (findRows.length) findInput.setAttribute('aria-activedescendant', `find-${i}`);
+  else findInput.removeAttribute('aria-activedescendant');
+}
+function runFind(i) {
+  const row = findRows[i];
+  if (!row) return;
+  finder.close();
+  row.run();
+}
+function openFind() {
+  if (busy || $('#app').hidden || document.querySelector('dialog[open]')) return;
+  findInput.value = '';
+  findInput.placeholder = mode === 'work' ? '搜尋工作環境，或輸入「新增」' : '搜尋私人環境，或輸入「新增」';
+  renderFind();
+  finder.showModal();
+  findInput.focus();
+}
+findInput.addEventListener('input', renderFind);
+findInput.addEventListener('keydown', (e) => {
+  if (e.isComposing) return; // 注音、拼音選字時的 Enter 不算
+  if (e.key === 'Enter') { e.preventDefault(); runFind(findAt); }
+  if (!['ArrowDown', 'ArrowUp'].includes(e.key) || !findRows.length) return;
+  e.preventDefault();
+  markFind((findAt + (e.key === 'ArrowDown' ? 1 : -1) + findRows.length) % findRows.length);
+  $(`#find-${findAt}`).scrollIntoView({ block: 'nearest' });
+});
+finder.addEventListener('click', (e) => { if (e.target === finder) finder.close(); });
+$('#open-find').addEventListener('click', openFind);
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k' && !$('#app').hidden) {
+    e.preventDefault();
+    openFind();
+  }
 });
 
 /* ---------- 活動倒數 ---------- */
@@ -793,7 +990,7 @@ function renderEvent(e) {
   const plate = { last: ' late', near: ' now', soon: ' none' }[state.key] ?? '';
   const when = state.key === 'soon' ? `${clock(e.starts)} 開始，${clock(e.ends)} 結束` : `${clock(e.ends)} 結束`;
   return h('li', { className: `row${state.key === 'ended' ? ' done' : ''}${selected === e.id ? ' selected' : ''}` },
-    h('button', { className: 'open', onclick: () => select(e.id) },
+    h('button', { className: 'open', onclick: () => (filter.status === 'home' ? goTo('events', e.id) : select(e.id)) },
       h('span', { className: `plate${plate}` }, state.text),
       h('span', { className: 'text' }, h('b', {}, e.title),
         h('span', { className: 'preview' }, [e.game, e.type, drafts.has(`events-${e.id}`) && '尚未儲存'].filter(Boolean).join('　')),
@@ -816,7 +1013,7 @@ let shownPeriod = periodStart('daily');
 function refreshPeriod() {
   if (shownPeriod === periodStart('daily')) return;
   shownPeriod = periodStart('daily');
-  if (!$('#app').hidden && kind() === 'tasks') renderBoard();
+  if (!$('#app').hidden && ['tasks', 'home'].includes(filter.status)) renderBoard();
 }
 setInterval(refreshPeriod, 60_000);
 document.addEventListener('visibilitychange', refreshPeriod);
@@ -880,8 +1077,9 @@ function renderGame(g) {
 }
 function renderTask(t) {
   const done = taskDone(t);
+  const home = filter.status === 'home';
   return h('li', { className: `row${done ? ' done' : ''}${selected === t.id ? ' selected' : ''}`, 'data-id': t.id },
-    done ? h('span', { className: 'grip' }) : gripFor(t, t.title),
+    !home && (done ? h('span', { className: 'grip' }) : gripFor(t, t.title)),
     h('button', { className: 'check', 'aria-pressed': String(done), 'aria-label': done ? `將「${t.title}」改回未完成` : `完成「${t.title}」`,
       onclick: async () => {
         try {
@@ -889,7 +1087,7 @@ function renderTask(t) {
           renderBoard();
         } catch (e) { toast(e.message, true); }
       } }, icon('check')),
-    h('button', { className: 'open', onclick: () => select(t.id) },
+    h('button', { className: 'open', onclick: () => (home ? goTo('tasks', t.id) : select(t.id)) },
       h('span', { className: `plate${t.repeat === 'weekly' ? '' : ' none'}` }, t.repeat === 'weekly' ? '每週' : '每日'),
       h('span', { className: 'text' }, h('b', {}, t.title), t.game && h('span', { className: 'preview' }, t.game))));
 }
@@ -1074,7 +1272,7 @@ function takeStocks({ rows, ...info }) {
 }
 let polling = false;
 async function pollStocks() {
-  const ready = () => !$('#app').hidden && kind() === 'stocks';
+  const ready = () => !$('#app').hidden && ['stocks', 'home'].includes(filter.status);
   if (polling || !ready() || document.hidden || !lists.stocks.length) return;
   polling = true;
   try {
@@ -1115,6 +1313,19 @@ function sparkline(points) {
   return svg;
 }
 
+function stockRow(r) {
+  const c = change(r);
+  const home = filter.status === 'home';
+  return h('li', { className: `row${!home && selected === r.id ? ' selected' : ''}`, 'data-id': r.id },
+    !home && gripFor(r, r.name),
+    h('button', { className: 'open stock', onclick: () => (home ? goTo('stocks', r.id) : select(r.id)) },
+      h('span', { className: 'text' }, h('b', {}, r.name), h('span', { className: 'preview' }, r.symbol)),
+      sparkline(r.spark),
+      h('span', { className: 'quote' }, h('b', {}, priceText(r.price)), c != null && delta(c, percent(c / r.prev))),
+      r.shares > 0 && h('span', { className: 'holding' },
+        h('span', {}, `${digits(r.shares, 4)} 股`), h('b', {}, money(r.shares * (r.price ?? 0), isUs(r))),
+        delta(profit(r), `${money(Math.abs(profit(r)), isUs(r))}（${percent(profit(r) / r.cost)}）`))));
+}
 function renderStocks() {
   const q = filter.q.trim().toLowerCase();
   const all = [...lists.stocks].sort((a, b) => a.position - b.position);
@@ -1125,18 +1336,7 @@ function renderStocks() {
   }
   $('#list').replaceChildren(
     ...(q ? [] : [renderHoldings(all)]),
-    ...rows.map((r) => {
-      const c = change(r);
-      return h('li', { className: `row${selected === r.id ? ' selected' : ''}`, 'data-id': r.id },
-        gripFor(r, r.name),
-        h('button', { className: 'open stock', onclick: () => select(r.id) },
-          h('span', { className: 'text' }, h('b', {}, r.name), h('span', { className: 'preview' }, r.symbol)),
-          sparkline(r.spark),
-          h('span', { className: 'quote' }, h('b', {}, priceText(r.price)), c != null && delta(c, percent(c / r.prev))),
-          r.shares > 0 && h('span', { className: 'holding' },
-            h('span', {}, `${digits(r.shares, 4)} 股`), h('b', {}, money(r.shares * (r.price ?? 0), isUs(r))),
-            delta(profit(r), `${money(Math.abs(profit(r)), isUs(r))}（${percent(profit(r) / r.cost)}）`))));
-    }),
+    ...rows.map(stockRow),
     h('li', { className: 'sources' },
       ...stockInfo.problems.map((p) => h('p', { className: 'error' }, p)),
       h('p', {}, '報價可能延遲，僅供參考。損益沒有計入股利、賣出時的手續費和交易稅，走勢沒有還原除權息。'),
@@ -1416,6 +1616,7 @@ passwordForm.addEventListener('submit', async (e) => {
     toast('密碼已修改，其他裝置需要重新登入');
   } catch (err) { error.textContent = err.message; } finally { button.disabled = false; }
 });
+$('#settings-switch').addEventListener('click', () => { $('#settings').close(); $('#switch').click(); });
 $('#settings-logout').addEventListener('click', () => $('#logout').click());
 
 /* ---------- 圖片放大 ---------- */
@@ -1451,6 +1652,7 @@ viewer.addEventListener('keydown', (e) => {
 /* ---------- 側欄 ---------- */
 $('#switch').addEventListener('click', () => { if (!busy) showSwitch(); });
 $('#rail-new').addEventListener('click', () => { select(null); $('#panel input')?.focus(); });
+if (/Mac|iPhone|iPad/.test(navigator.platform)) $('#open-find kbd').textContent = '⌘ K';
 $('#logout').addEventListener('click', async () => {
   if (busy) return;
   try { await call('POST', '/api/logout'); showLogin(false); } catch (e) { toast(e.message, true); }
